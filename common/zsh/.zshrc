@@ -372,8 +372,10 @@ remove_multiline_history() {
   # Replace the old history file with the cleaned version
   mv ~/.zsh_history.cleaned ~/.zsh_history
 
-  # Reload zsh history
-  fc -R ~/.zsh_history
+  # Replace the history list when the cleaned file is active.
+  if [[ ${HISTFILE:-} == ~/.zsh_history ]]; then
+    builtin fc -p "$HISTFILE"
+  fi
 }
 
 #xdg-open newest file in directory

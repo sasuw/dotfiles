@@ -83,6 +83,7 @@ function source_all_sh_files_in_subdir_of_home() {
   for file in "$subdir"/*.sh "$subdir"/*.zsh; do
     [[ -e "$file" ]] || continue
     [[ "$file" != "$HOME/.shellinclude/00-personal-root.sh" ]] || continue
+    [[ "$file" != "$HOME/.shellinclude/01-personal-env.sh" ]] || continue
     debug "Sourcing $file"
 
     if [[ "$DEBUG" == true ]]; then
@@ -93,7 +94,7 @@ function source_all_sh_files_in_subdir_of_home() {
     # call, which is zsh-only syntax and a bash syntax error) so the file does
     # not inherit this function's directory argument as its own positional
     # parameter. common.sh is zsh-only overall, but this file also gets
-    # sourced from bash-shebang callers like dotfiletracker/envmaker.sh when
+    # sourced from bash-shebang callers like envmaker.sh when
     # invoked under a bash login shell (e.g. root on hosts where root's shell
     # is bash), so this one construct must parse under both.
     _source_one_file_isolated() {

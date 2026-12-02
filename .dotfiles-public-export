@@ -1,0 +1,7 @@
+This file marks a standalone clone of the public dotfiles repository.
+
+add_to_path.sh and add_function_for_cmd.sh treat every file in a checkout
+that has this file at its root as published. They write there only when you
+name the destination with --layer-root, --source or --file and add --public;
+writer.default_source never selects such a file. Keep this file at the root.
+See "Helper scripts that write configuration" in README.md.

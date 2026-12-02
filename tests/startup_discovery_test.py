@@ -47,6 +47,32 @@ class StartupDiscoveryTest(unittest.TestCase):
         self.assertEqual(self.shell('source ~/.zshrc; print -r -- $DOTFILE_DIR', interactive=True),
                          self.env['DOTFILE_DIR'])
 
+    def test_interactive_zsh_sources_personal_env_once_before_includes(self):
+        marker = self.home / 'markers'
+        includes = self.home / '.shellinclude'
+        for name, label in (
+            ('01-personal-env.sh', 'early'),
+            ('10-first.sh', 'first'),
+            ('20-second.sh', 'second'),
+            ('30-last.zsh', 'zsh'),
+        ):
+            (includes / name).write_text(f'printf "{label}\\n" >> "$HOME/markers"\n')
+
+        subprocess.run(['zsh', '-i', '-c', 'exit'], env=self.env, stdin=subprocess.DEVNULL,
+                       text=True, capture_output=True, check=True)
+        self.assertEqual(marker.read_text().splitlines(), ['early', 'first', 'second', 'zsh'])
+
+        marker.unlink()
+        os_category = self.shell('print -r -- $OS_CATEGORY')
+        localenv_dir = self.home / f'.localenv-interactive-os-{os_category}'
+        localenv_dir.mkdir()
+        (localenv_dir / '01-personal-env.sh').write_text('printf "localenv\\n" >> "$HOME/markers"\n')
+
+        subprocess.run(['zsh', '-i', '-c', 'exit'], env=self.env, stdin=subprocess.DEVNULL,
+                       text=True, capture_output=True, check=True)
+        self.assertEqual(marker.read_text().splitlines(),
+                         ['localenv', 'early', 'first', 'second', 'zsh'])
+
     def rule(self, name, env):
         return subprocess.run([ROOT / 'rules' / name], env=env,
                               text=True, capture_output=True)

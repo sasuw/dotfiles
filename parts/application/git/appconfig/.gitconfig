@@ -24,7 +24,6 @@
 	connectTimeout = 10
 	postBuffer = 524288000
 [include]
-	path = ~/Projects/github.com/GitAlias/gitalias/gitalias.txt
 	path = ~/.gitconfig-private
 	path = ~/.gitconfig-company
 	path = ~/.gitconfig-projects

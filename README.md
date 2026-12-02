@@ -43,7 +43,7 @@ personal copy wins as a whole. See
 Git uses one shared `~/.gitconfig` from this repository. It loads optional
 `~/.gitconfig-private`, `~/.gitconfig-company` and `~/.gitconfig-projects`
 files, so higher layers can add settings without replacing the shared file.
-The shared config sets `user.useConfigOnly`; put author identities in the
+The shared file sets `user.useConfigOnly`; put author identities in the
 appropriate private include. Git refuses commits where no identity applies.
 
 ## Install
@@ -53,7 +53,8 @@ appropriate private include. Git refuses commits where no identity applies.
 - Git, zsh, Perl 5.16 or newer, and `hostname`. Bash is optional; it gets a
   smaller setup than zsh (see [After the install](#after-the-install)).
 - Standard Unix tools, including `find`, `readlink` and `xargs`. Some helper
-  functions also use `realpath` and `sort`.
+  functions also use `realpath` and `sort`. The configuration writers need
+  `jq` to read an export inventory.
 - GNU Stow 2.4.1 installed at exactly `/opt/stow-2.4.1/bin/stow`, together
   with its matching Perl modules. A `stow` found elsewhere on `PATH` is not
   used.
@@ -90,7 +91,7 @@ flowchart LR
    `DOTFILE_DIR` names this generic checkout. Its default is `$HOME/dotfiles`.
 
 2. Install GNU Stow 2.4.1 under `/opt` as described in envmaker's
-   [Stow prerequisite guide](https://github.com/sasuw/envmaker/blob/02a190aff0b9de7fb8e04d7c081d401f830a787d/docs/prerequisites.md).
+   [Stow prerequisite guide](https://github.com/sasuw/envmaker/blob/90004deb4b9c328163bdcb2f0f6ceb25b4111d13/docs/prerequisites.md).
    In short: download and verify `stow-2.4.1.tar.gz` from GNU, then in the
    extracted source run:
 
@@ -228,7 +229,7 @@ flowchart LR
 
 2. Register both repositories, lowest priority first. Keep a copy of any
    existing configuration, then put these lines into
-   `${XDG_CONFIG_HOME:-$HOME/.config}/dotfiletracker/config` (create the
+   `${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config` (create the
    directory if needed):
 
    ```text
@@ -297,12 +298,205 @@ flowchart LR
 ### Helper scripts that write configuration
 
 `add_to_path.sh` adds a directory to `PATH`, and `add_function_for_cmd.sh`
-adds a shell function. With the stack registered, tell them which repository
-to change:
+adds a shell function. Both refuse to write to a file that may be published
+unless you ask for it with `--public`. This repository is published, so its
+files count as published. Your personal repository from step 1 counts as
+unknown until it lists its include files as personal. Do that once before
+the first write. You create, stage and commit three files yourself:
+`common/shellutil/.shellinclude/zz-personal-paths.sh`,
+`common/alias/.shellinclude/zz-personal-aliases.sh` and
+`docs/plans/public_release_inventory.json`. First check the repository. This
+block only reads: it writes, stages and commits nothing, and it stops at the
+first problem.
+
+```sh
+(
+  export GIT_OPTIONAL_LOCKS=0
+  stop() { echo "Stop: $*" >&2; exit 1; }
+  cd "$HOME/dotfiles-personal" || stop 'no ~/dotfiles-personal'
+  top=$(git rev-parse --show-toplevel) || stop 'not a Git checkout'
+  here=$(pwd -P)
+  [ "$top" = "$here" ] || stop "the checkout starts at $top"
+  [ ! -e .dotfiles-public-export ] || stop 'this is the published checkout'
+  for op in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+    op_path=$(git rev-parse --git-path "$op") || stop 'git rev-parse failed'
+    [ ! -e "$op_path" ] || stop "finish or abort the merge, rebase or cherry-pick ($op)"
+  done
+  inventory=docs/plans/public_release_inventory.json
+  todo=
+  for file in common/shellutil/.shellinclude/zz-personal-paths.sh \
+    common/alias/.shellinclude/zz-personal-aliases.sh "$inventory"; do
+    part=$file
+    while :; do
+      [ ! -L "$part" ] || stop "$part is a symlink"
+      case $part in */*) part=${part%/*} ;; *) break ;; esac
+    done
+    [ -f "$file" ] || [ ! -e "$file" ] || stop "$file is not a regular file"
+    [ -e "$file" ] || todo=yes
+    tag=$(git ls-files -v -- "$file") || stop 'git ls-files failed'
+    case $tag in [[:lower:]]* | S*) stop "$file is marked assume-unchanged or skip-worktree" ;; esac
+    change=$(git status --porcelain --no-renames --untracked-files=all -- "$file") ||
+      stop 'git status failed'
+    case $change in D* | ?D*) stop "$file is deleted in Git; restore it or commit the deletion" ;; esac
+    [ -z "$change" ] || { echo "$change"; todo=yes; }
+    if git check-ignore -q -- "$file"; then stop "$file is ignored by Git"
+    elif [ "$?" -ne 1 ]; then stop 'git check-ignore failed'; fi
+  done
+  if [ -e "$inventory" ]; then
+    jq -e '.files | type == "array"' "$inventory" > /dev/null ||
+      stop "$inventory is empty or invalid; repair it and commit nothing until then"
+    for file in common/shellutil/.shellinclude/zz-personal-paths.sh \
+      common/alias/.shellinclude/zz-personal-aliases.sh; do
+      layers=$(jq -c --arg s "$file" '[.files[] | objects | select(.source == $s) | .layer]' \
+        "$inventory") || stop "cannot read $inventory"
+      echo "$file: $layers"
+      case $layers in
+        '[]') todo=yes ;;
+        '["personal"]') ;;
+        *) stop "$inventory has conflicting rows for $file; review them" ;;
+      esac
+    done
+  fi
+  [ -n "$todo" ] || { echo 'Setup is complete; nothing to change or commit.'; exit 0; }
+  echo 'Continue with the steps below.'
+)
+```
+
+The check is advisory: it describes the repository at the moment it runs.
+Keep other editors and Git commands away from `~/dotfiles-personal` until
+you have committed, and run the check again right before each step below.
+Stop whenever the check, a command or a diff shows a path or a change you
+did not expect.
+
+- `Stop:` names what to fix, for example a deleted include, a symlink, an
+  ignored path, a file that Git is told not to check for changes (set
+  directly or through `core.ignoreStat`; clear it with
+  `git update-index --no-assume-unchanged -- FILE` and
+  `git update-index --no-skip-worktree -- FILE`) or an unfinished merge.
+  Fix it, then run the check again.
+- `Setup is complete` means the three files are committed and the inventory
+  lists each include once as personal. Nothing needs to change or be
+  committed.
+- For an empty or invalid inventory, fix the JSON by hand or restore the
+  committed version with
+  `git restore -- docs/plans/public_release_inventory.json`. Commit nothing
+  until the check passes.
+- Otherwise the check lists the `git status` lines of the three files and,
+  for an existing inventory, the layers it lists for each include. A status
+  line comes from your own edits or an earlier attempt, for example a commit
+  that a hook refused. Make sure the file and its content are yours before
+  you go on, and skip the steps for files that already exist.
+
+Step 1: create the include files that are missing. `set -C` makes the shell
+refuse to replace a file that appeared in the meantime.
+
+```sh
+(
+  set -eC
+  cd "$HOME/dotfiles-personal"
+  for file in common/shellutil/.shellinclude/zz-personal-paths.sh \
+    common/alias/.shellinclude/zz-personal-aliases.sh; do
+    if [ ! -e "$file" ]; then mkdir -p "${file%/*}"; : > "$file"; fi
+  done
+)
+```
+
+Step 2, without an inventory: write a draft, check it, and only then link it
+to its final name. `ln` refuses to replace an existing file.
+
+```sh
+(
+  set -eC
+  cd "$HOME/dotfiles-personal"
+  draft=docs/plans/public_release_inventory.json.new
+  mkdir -p docs/plans
+  cat > "$draft" <<'EOF'
+{
+  "files": [
+    {"source": "common/shellutil/.shellinclude/zz-personal-paths.sh", "layer": "personal"},
+    {"source": "common/alias/.shellinclude/zz-personal-aliases.sh", "layer": "personal"}
+  ]
+}
+EOF
+  jq -e '.files | length == 2' "$draft" > /dev/null
+  ln "$draft" docs/plans/public_release_inventory.json
+  rm "$draft"
+)
+```
+
+If this stops, the inventory is unchanged and nothing is staged. Delete the
+draft `docs/plans/public_release_inventory.json.new`, fix the cause and run
+the step again.
+
+Step 2, with an existing inventory: keep it. Add only the rows that the
+check showed as `[]` to its `files` list by hand, and leave its other rows
+as they are. Afterwards the check shows `["personal"]` for both includes.
+
+```json
+{"source": "common/shellutil/.shellinclude/zz-personal-paths.sh", "layer": "personal"},
+{"source": "common/alias/.shellinclude/zz-personal-aliases.sh", "layer": "personal"}
+```
+
+Step 3: look at all pending changes, stage the three files and read the
+staged diff of exactly these files.
+
+```sh
+(
+  cd "$HOME/dotfiles-personal" || exit 1
+  git status --short --untracked-files=all
+  git add -- common/shellutil/.shellinclude/zz-personal-paths.sh \
+    common/alias/.shellinclude/zz-personal-aliases.sh \
+    docs/plans/public_release_inventory.json &&
+  git diff --cached -- common/shellutil/.shellinclude/zz-personal-paths.sh \
+    common/alias/.shellinclude/zz-personal-aliases.sh \
+    docs/plans/public_release_inventory.json
+)
+```
+
+The diff may show only new include files and the two inventory rows. If it
+shows anything else, stop and review it before you commit.
+
+Step 4: commit the three files. Other staged or unstaged changes stay as
+they are.
+
+```sh
+(
+  cd "$HOME/dotfiles-personal" || exit 1
+  git commit -m 'Mark the personal includes as private' -- \
+    common/shellutil/.shellinclude/zz-personal-paths.sh \
+    common/alias/.shellinclude/zz-personal-aliases.sh \
+    docs/plans/public_release_inventory.json
+)
+```
+
+If you already keep PATH entries in a personal `path_additions.sh`,
+`add_to_path.sh` writes to the new `zz-personal-paths.sh` from now on; keep
+that file and move the entries from `path_additions.sh` into it before the
+first write.
+
+Then tell the helpers which repository to change:
 
 ```sh
 add_to_path.sh --source personal --no-git "$HOME/tools/bin"
 add_function_for_cmd.sh --source personal --no-git show_root 'git rev-parse --show-toplevel'
+```
+
+To leave out `--source personal`, add this line to the registry
+`${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config`:
+
+```text
+writer.default_source=personal
+```
+
+```sh
+add_to_path.sh --no-git "$HOME/other/bin"
+```
+
+To change this repository on purpose, name it and add `--public`:
+
+```sh
+add_to_path.sh --source generic --public --no-git "$HOME/tools/bin"
+add_function_for_cmd.sh --layer-root "$HOME/dotfiles" --public --no-git show_top 'git rev-parse --show-toplevel'
 ```
 
 - `--source personal` writes into the root of `source.personal`.
@@ -312,20 +506,51 @@ add_function_for_cmd.sh --source personal --no-git show_root 'git rev-parse --sh
   `common/alias/.shellinclude/zz-personal-aliases.sh`, otherwise `aliases.sh`.
   If neither exists, the helper refuses. Create and commit that file first,
   or pass `--file` with a file inside that repository.
-- Without a registered stack, use `--layer-root "$HOME/dotfiles"` instead of
-  `--source`. `--source` and `--layer-root` cannot be combined. With both
-  `--layer-root` and `--file`, the file must be inside that root and belong
-  to its Git repository.
+- Without a registered stack, name the repository with `--layer-root DIR`, or
+  a file with `--file FILE`. `--source` and `--layer-root` cannot be
+  combined. With both `--layer-root` and `--file`, the file must be inside
+  that root and belong to its Git repository.
+- Without `--source`, `--layer-root` or `--file`, the helpers use the source
+  named by `writer.default_source`, exactly as `--source ID` would. Without
+  that line, or with an empty value, they refuse and ask for a destination.
+  An ID that is not registered, a line that appears twice, and the line in a
+  registry without `source.*` entries are errors; the helpers never fall back
+  to another repository. envmaker ignores the line.
+- How the helpers decide whether the final file, after following symlinks,
+  is published:
+  1. A `.dotfiles-public-export` file in the file's directory or in any
+     directory above it marks it as published. This repository has one at
+     its root.
+  2. Otherwise only `docs/plans/public_release_inventory.json` at the root of
+     the file's Git checkout counts. Its `files` row for the file's path
+     decides: `personal` and `excluded` are private, `generic` is published.
+     A file without a row is unknown, and so is a file outside any Git
+     checkout. An inventory in a subdirectory is ignored.
+  3. A file listed as private that has more than one hard link is unknown:
+     its other names might be published.
+
+  The helpers read only `source` and `layer` of each `files` row; reading the
+  inventory needs `jq`.
+
+- A published or unknown file needs an explicit destination and `--public`.
+  The default never writes there, even with `--public`.
+- Just before appending, and before a preview, the helpers check the file
+  again: the same file, reached through the same directories, with the same
+  result. Otherwise they stop without writing.
 - `--dry-run` shows the change. Without `--no-git`, the helper stages,
   commits and pushes the changed file. Before that it checks that the file is
   tracked and unchanged, that the branch is not detached and that a push
   remote exists; a `--dry-run` without `--no-git` runs these checks too.
+  A refusal leaves the file, the Git index and the branch unchanged in every
+  mode.
 - `add_function_for_cmd.sh` refuses a function name that its own repository
   or any registered repository already defines in its shell startup files or
   includes, and a name that is already a zsh command or builtin unless you
   pass `--force`. It refuses to run while the registry is invalid, whichever
-  destination option you use. The helpers never pick a repository on their
-  own.
+  destination option you use. It also refuses when it cannot read a scanned
+  repository, a directory below its `common/` or `parts/`, or a shell file
+  there, or cannot resolve a symlink among them, because the duplicate check
+  would be incomplete.
 
 For a new application include, run
 `dotfiles_add_application_config <layer-root> <application-name> [config-name]`
@@ -386,8 +611,8 @@ point nowhere until it is back. Recovery refuses to touch files that someone
 replaced and refuses while a recorded process is still running. Do not delete
 envmaker's journal, state or lock files, and do not rerun a failed operation
 blindly. envmaker's
-[state and recovery reference](https://github.com/sasuw/envmaker/blob/02a190aff0b9de7fb8e04d7c081d401f830a787d/docs/overlay_state.md)
-and [migration guide](https://github.com/sasuw/envmaker/blob/02a190aff0b9de7fb8e04d7c081d401f830a787d/docs/migrate_overlay.md)
+[state and recovery reference](https://github.com/sasuw/envmaker/blob/90004deb4b9c328163bdcb2f0f6ceb25b4111d13/docs/overlay_state.md)
+and [migration guide](https://github.com/sasuw/envmaker/blob/90004deb4b9c328163bdcb2f0f6ceb25b4111d13/docs/migrate_overlay.md)
 have the details.
 
 ## Checks and license

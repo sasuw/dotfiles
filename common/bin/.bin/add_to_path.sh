@@ -10,7 +10,7 @@ usage() {
   cat <<HELP
 Usage: $script_name [OPTIONS] DIRECTORY
 
-Save a guarded PATH addition in an explicitly selected layer, source or file.
+Save a guarded PATH addition in a selected layer, source or file.
 Append by default; existing PATH entries keep their position on reload.
 Relative directories are resolved against the current working directory.
 Paths under HOME are saved with a runtime HOME prefix; other text is literal.
@@ -19,27 +19,41 @@ Options:
       --prepend   Add before existing PATH entries instead of after them
       --layer-root DIR  Select a layer and its standard PATH include
       --source ID       Select the layer root registered as source.ID in
-                        \${XDG_CONFIG_HOME:-\$HOME/.config}/dotfiletracker/config;
+                        \${XDG_CONFIG_HOME:-\$HOME/.config}/envmaker/config;
                         its include is common/shellutil/.shellinclude/
                         zz-ID-paths.sh if present, else path_additions.sh
   -f, --file FILE       Save to an explicit existing shell include file;
                         with --layer-root or --source, FILE must be inside
                         that root and its Git repository
+      --public          Allow an explicit destination that is exported to
+                        the public repository or cannot be classified
   -n, --dry-run    Preview the entry and Git actions; change nothing
       --no-git     Save only; skip staging, committing, and pushing
       --           End options; required before a DIRECTORY starting with -
   -h, --help       Show this help
 
-Name --layer-root, --source or --file; --source excludes --layer-root.
+Without --layer-root, --source or --file, the source that
+writer.default_source=ID in that registry names is used as with --source ID;
+without that entry the run is refused. An unknown ID fails.
+The final file is exported when a .dotfiles-public-export marker sits in its
+directory or any directory above it. Otherwise the export inventory
+docs/plans/public_release_inventory.json at the root of its Git checkout
+decides: layer personal or excluded is private, generic is exported, a file
+without a row, or with several hard links, is unclassified. An exported or
+unclassified file needs an explicit destination and --public. So a personal
+source needs its include listed as personal in its own inventory first; see
+"Helper scripts that write configuration" in README.md.
+--source excludes --layer-root.
 By default FILE must be tracked and unchanged. Commit only FILE and push
 the current branch. Missing directories are saved but skipped at startup.
 An identical saved entry is a no-op; edit FILE to change saved ordering.
 Reload interactive zsh with soz afterwards. Other shells are not configured.
 
-Examples:
-  $script_name --layer-root ~/dotfiles ~/tools/bin
+Examples (the generic checkout ~/dotfiles is published):
   $script_name --source personal ~/tools/bin
-  $script_name --file ~/private/paths.sh --prepend /opt/example/bin
+  $script_name ~/tools/bin                    # writer.default_source=personal
+  $script_name --layer-root ~/dotfiles --public ~/tools/bin
+  $script_name --file ~/private/paths.sh --public --no-git --prepend /opt/example/bin
 HELP
 }
 
@@ -80,10 +94,11 @@ fi"
 main() {
   local placement=append dry_run=0 use_git=1 file=''
   local dotfiles_edit_layer_option='' dotfiles_edit_file_option='' dotfiles_edit_source_option=''
+  local dotfiles_edit_public_option=0
   while (( $# )); do
     case "$1" in
       --prepend) placement=prepend; shift ;;
-      --layer-root|-f|--file|--file=*|--source|--source=*)
+      --layer-root|-f|--file|--file=*|--source|--source=*|--public)
         dotfiles_edit_parse_destination_option "$@"
         shift "$REPLY" ;;
       -n|--dry-run) dry_run=1; shift ;;
@@ -101,9 +116,11 @@ main() {
   [[ "$directory" != *:* && "$directory" != *$'\n'* && "$directory" != *$'\r'* ]] \
     || usage_error 'DIRECTORY must not contain colons or line breaks'
   local dotfiles_edit_file dotfiles_edit_layer dotfiles_edit_root dotfiles_edit_relative
-  local dotfiles_edit_branch dotfiles_edit_remote
+  local dotfiles_edit_branch dotfiles_edit_remote dotfiles_edit_selected dotfiles_edit_identity
+  local dotfiles_edit_class dotfiles_edit_path_ids
   dotfiles_edit_select_file "$dotfiles_edit_layer_option" "$dotfiles_edit_file_option" \
-    'common/shellutil/.shellinclude/path_additions.sh' "$dotfiles_edit_source_option" paths
+    'common/shellutil/.shellinclude/path_additions.sh' "$dotfiles_edit_source_option" paths \
+    "$dotfiles_edit_public_option"
   file="$dotfiles_edit_file"
 
   # :a makes a lexical absolute path without resolving symlinks (:A would).
@@ -148,12 +165,13 @@ main() {
     file="$dotfiles_edit_file"
   fi
   if (( dry_run )); then
+    dotfiles_edit_confirm_target
     print -r -- "Would append to $file:"
     print -r -- "$block"
     (( ! use_git )) || dotfiles_edit_preview_git
     return 0
   fi
-  print -rn -- "$prefix$block"$'\n' >>"$file"
+  dotfiles_edit_append "$prefix$block"$'\n'
   print -r -- "Appended to $file:"
   print -r -- "$block"
   (( ! use_git )) || dotfiles_edit_publish "path: $placement $expr" entry

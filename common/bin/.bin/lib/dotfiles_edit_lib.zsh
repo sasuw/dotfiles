@@ -1,11 +1,18 @@
 # Shared destination selection and Git workflow for dotfiles-editing commands.
 # Source from zsh. Consumers provide die() (exit 1) and usage_error() (exit 2),
 # and call prepare before changing the target.
-# select sets dotfiles_edit_{file,layer}; prepare sets
-# dotfiles_edit_{file,root,relative,branch,remote}. Consumers can localize
-# these names in their calling function (zsh dynamic scope).
+# select sets dotfiles_edit_{file,layer,selected,identity,path_ids,class};
+# prepare sets dotfiles_edit_{file,root,relative,branch,remote}. Consumers can
+# localize these names in their calling function (zsh dynamic scope). Consumers change
+# the target only through dotfiles_edit_append, and call
+# dotfiles_edit_confirm_target before a preview.
 #
-# Source registry: ${XDG_CONFIG_HOME:-$HOME/.config}/dotfiletracker/config,
+# Without --layer-root, --source or --file, select uses the source that
+# writer.default_source names in the registry. It then classifies the final
+# file (dotfiles_edit_classify) and refuses an exported or unclassified file
+# unless the destination was explicit and --public was given.
+#
+# Source registry: ${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config,
 # read as data with the contract of dft_load_registry and dft_add_source in
 # envmaker's bin/source_registry.sh. Nothing in it is evaluated, sourced,
 # globbed or expanded, except a leading ~, $HOME or ${HOME} alone or before
@@ -13,16 +20,18 @@
 # `emulate -L zsh`, so startup-file options cannot change parsing; ERR_EXIT is
 # off there, so every failure is checked explicitly.
 
-# Option parsing for --layer-root, -f/--file, --file=, --source and --source=.
-# Sets REPLY to the number of arguments consumed (0: "$1" is no such option)
-# and the caller's dotfiles_edit_{layer,file,source}_option. Each option may
-# be given once and must not be empty; --source and --layer-root exclude each
-# other. Every violation is a usage error.
+# Option parsing for --layer-root, -f/--file, --file=, --source, --source=
+# and --public. Sets REPLY to the number of arguments consumed (0: "$1" is no
+# such option) and the caller's dotfiles_edit_{layer,file,source,public}_option.
+# Each destination option may be given once and must not be empty; --source
+# and --layer-root exclude each other. Every violation is a usage error.
 dotfiles_edit_parse_destination_option() {
   emulate -L zsh
   local option="$1" value
   REPLY=0
   case "$option" in
+    --public)
+      dotfiles_edit_public_option=1; REPLY=1 ;;
     --layer-root)
       (( $# >= 2 )) || usage_error "$option needs a directory"
       [[ -z "$dotfiles_edit_layer_option" ]] || usage_error 'layer root was specified more than once'
@@ -63,7 +72,7 @@ dotfiles_edit_valid_source_id() {
 
 # Sets REPLY to the registry path; an empty XDG_CONFIG_HOME counts as unset.
 dotfiles_edit_registry_path() {
-  REPLY="${XDG_CONFIG_HOME:-$HOME/.config}/dotfiletracker/config"
+  REPLY="${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config"
 }
 
 # Expands only ~, $HOME and ${HOME}, alone or followed by a slash; REPLY.
@@ -79,11 +88,37 @@ dotfiles_edit_expand_home() {
   esac
 }
 
+# dotfiles_edit_path_missing NAME
+# Returns 0 when NAME does not exist, not even as a dangling symlink, because
+# it is missing: its nearest existing ancestor is no directory, or one that
+# can be searched. Returns 1 when NAME exists, or when that ancestor is a
+# directory without search permission, which hides whether NAME exists.
+# Ancestors are taken lexically from NAME, made absolute with PWD.
+dotfiles_edit_path_missing() {
+  emulate -L zsh
+  local name="$1"
+  [[ ! -e "$name" && ! -L "$name" ]] || return 1
+  [[ "$name" == /* ]] || name="$PWD/$name"
+  while [[ "$name" != / ]]; do
+    name="${name:h}"
+    if [[ -e "$name" || -L "$name" ]]; then
+      [[ ! -d "$name" || -x "$name" ]]
+      return
+    fi
+  done
+  return 0
+}
+
 # Reads the registry once per process. Returns 0 when it was parsed, 1 when
 # it is invalid (reason in dotfiles_edit_registry_error), 2 when it does not
 # exist. Sets dotfiles_edit_registry_{file,mode,ids,roots,legacy}; mode is
 # stack or legacy. Stack roots are existing directories in the canonical form
-# of dotfiles_edit_canonical_path.
+# of dotfiles_edit_canonical_path. writer.default_source is kept unquoted in
+# dotfiles_edit_registry_default, and the number of such lines in
+# dotfiles_edit_registry_default_count; it is checked only when it is used
+# (dotfiles_edit_default_source). envmaker ignores the key.
+# A registry behind a directory without search permission is invalid, not
+# absent, so the duplicate scan never drops its sources silently.
 dotfiles_edit_load_registry() {
   emulate -L zsh
   setopt extended_glob
@@ -95,11 +130,17 @@ dotfiles_edit_load_registry() {
   config="$REPLY"
   typeset -g dotfiles_edit_registry_file="$config" dotfiles_edit_registry_mode=''
   typeset -g dotfiles_edit_registry_legacy='' dotfiles_edit_registry_error=''
+  typeset -g dotfiles_edit_registry_default=''
+  typeset -gi dotfiles_edit_registry_default_count=0
   typeset -ga dotfiles_edit_registry_ids dotfiles_edit_registry_roots
   dotfiles_edit_registry_ids=()
   dotfiles_edit_registry_roots=()
   typeset -g dotfiles_edit_registry_status=1
   if [[ ! -e "$config" && ! -L "$config" ]]; then
+    if ! dotfiles_edit_path_missing "$config"; then
+      dotfiles_edit_registry_error="cannot check source registry (a parent directory cannot be searched): $config"
+      return 1
+    fi
     dotfiles_edit_registry_status=2
     return 2
   fi
@@ -166,6 +207,11 @@ dotfiles_edit_load_registry() {
           done
           dotfiles_edit_registry_ids+=("$id")
           dotfiles_edit_registry_roots+=("$root")
+          ;;
+        writer.default_source)
+          dotfiles_edit_unquote "$value"
+          dotfiles_edit_registry_default="$REPLY"
+          (( ++dotfiles_edit_registry_default_count ))
           ;;
         dotfiles_dir|dotfile_dir)
           if (( ! legacy_seen )); then
@@ -364,18 +410,245 @@ dotfiles_edit_registered_roots() {
   done
 }
 
-# dotfiles_edit_select_file LAYER FILE RELATIVE [SOURCE KIND]
-# Selects the target from --layer-root LAYER, --file FILE or --source SOURCE.
-# RELATIVE is the standard include under a layer. With SOURCE and no FILE,
-# ROOT/${RELATIVE:h}/zz-SOURCE-KIND.sh wins over ROOT/RELATIVE when it exists.
+# Sets REPLY to the source ID that writer.default_source names, or dies.
+# A missing registry, or a missing or blank value, refuses as without the
+# key. A repeated key, a value in a legacy registry, an invalid ID and an
+# unknown ID fail; nothing falls back to another root.
+dotfiles_edit_default_source() {
+  emulate -L zsh
+  local refusal='specify --layer-root, --source or --file' value index
+  dotfiles_edit_load_registry
+  case $? in
+    0) ;;
+    2) die "$refusal (or set writer.default_source=ID in $dotfiles_edit_registry_file)" ;;
+    *) die "$refusal; writer.default_source cannot be read: $dotfiles_edit_registry_error" ;;
+  esac
+  (( dotfiles_edit_registry_default_count <= 1 )) \
+    || die "writer.default_source is set more than once in $dotfiles_edit_registry_file"
+  value="$dotfiles_edit_registry_default"
+  [[ "$value" == *[^[:space:]]* ]] \
+    || die "$refusal (or set writer.default_source=ID in $dotfiles_edit_registry_file)"
+  [[ "$dotfiles_edit_registry_mode" == stack ]] \
+    || die "writer.default_source requires stack configuration (source.<id> entries) in $dotfiles_edit_registry_file"
+  dotfiles_edit_valid_source_id "$value" \
+    || die "invalid writer.default_source in $dotfiles_edit_registry_file: $value"
+  index="${dotfiles_edit_registry_ids[(Ie)$value]}"
+  (( index )) \
+    || die "writer.default_source names an unknown source: $value (registered: ${(j:, :)dotfiles_edit_registry_ids})"
+  REPLY="$value"
+}
+
+# The marker file at the root of a standalone public clone. The export
+# writes it from export/public/dotfiles-public-export.
+dotfiles_edit_public_marker='.dotfiles-public-export'
+# The export inventory, relative to the root of the checkout that holds it.
+dotfiles_edit_inventory='docs/plans/public_release_inventory.json'
+
+# dotfiles_edit_classify FILE
+# Sets REPLY to exported, private or unclassified for the canonical FILE, and
+# dotfiles_edit_class_basis to the metadata that decided it:
+#   1. The public-export marker in the directory of FILE or in any directory
+#      above it, up to /, makes FILE exported. A marker wins over every
+#      inventory, so metadata nested inside a public clone cannot hide it.
+#   2. Otherwise the checkout that owns FILE decides: the nearest directory
+#      above FILE that holds .git, which must also be the top level that Git
+#      reports when git is installed. Without one, FILE is unclassified.
+#   3. Only the export inventory at the root of that checkout counts. Its
+#      exact files row for the path of FILE relative to that root decides:
+#      layer generic is exported, personal and excluded are private, no row
+#      is unclassified. An inventory elsewhere in the checkout is ignored.
+#   4. A private FILE with more than one hard link is unclassified: its
+#      other names may be exported, and they cannot be found.
+# An inventory that cannot be read, is no regular file, or has a malformed
+# or repeated row dies.
+dotfiles_edit_classify() {
+  emulate -L zsh
+  zmodload -F zsh/stat b:zstat 2>/dev/null || die 'the zsh/stat module is required'
+  local file="$1" dir="${1:h}" base marker inventory relative answer root='' git_root
+  local -A info
+  typeset -g dotfiles_edit_class_basis=''
+  while :; do
+    base="${dir%/}"
+    marker="$base/$dotfiles_edit_public_marker"
+    if [[ -e "$marker" || -L "$marker" ]]; then
+      dotfiles_edit_class_basis="public-export marker $marker"
+      REPLY=exported
+      return 0
+    fi
+    [[ -n "$root" || ( ! -e "$base/.git" && ! -L "$base/.git" ) ]] || root="${base:-/}"
+    [[ -n "$base" ]] || break
+    dir="${dir:h}"
+  done
+  REPLY=unclassified
+  if [[ -z "$root" ]]; then
+    dotfiles_edit_class_basis="it is in no Git checkout, and no $dotfiles_edit_public_marker marker covers it"
+    return 0
+  fi
+  if (( $+commands[git] )); then
+    git_root="$(command git --no-optional-locks -C "${file:h}" rev-parse --show-toplevel 2>/dev/null)" \
+      || git_root=''
+    if [[ -z "$git_root" || ! "$git_root" -ef "$root" ]]; then
+      dotfiles_edit_class_basis="Git does not report $root as the top level of its checkout"
+      return 0
+    fi
+  fi
+  inventory="${root%/}/$dotfiles_edit_inventory"
+  if [[ ! -e "$inventory" && ! -L "$inventory" ]]; then
+    dotfiles_edit_class_basis="its checkout $root has no $dotfiles_edit_inventory, and no $dotfiles_edit_public_marker marker covers it"
+    return 0
+  fi
+  [[ -f "$inventory" && ! -L "$inventory" && -r "$inventory" ]] \
+    || die "cannot classify $file: export inventory is not a readable regular file: $inventory"
+  (( $+commands[jq] )) \
+    || die "cannot classify $file: jq is required to read $inventory"
+  relative="${file#"${root%/}/"}"
+  answer="$(command jq -r --arg p "$relative" '
+    if (.files | type) != "array" then "invalid"
+    else [.files[] | select(type == "object" and .source == $p) | .layer]
+      | if length == 0 then "unclassified"
+        elif length > 1 then "repeated"
+        elif .[0] == "generic" then "exported"
+        elif .[0] == "personal" or .[0] == "excluded" then "private"
+        else "invalid" end
+    end' "$inventory" </dev/null 2>/dev/null)" \
+    || die "cannot classify $file: $inventory is not valid JSON"
+  case "$answer" in
+    exported|private)
+      dotfiles_edit_class_basis="$inventory classifies $relative as $answer" ;;
+    unclassified)
+      dotfiles_edit_class_basis="$inventory has no row for $relative" ;;
+    repeated) die "cannot classify $file: $inventory has more than one row for $relative" ;;
+    *) die "cannot classify $file: $inventory has no valid row for $relative" ;;
+  esac
+  if [[ "$answer" == private ]]; then
+    zstat -L -H info -- "$file" 2>/dev/null || die "cannot classify $file: it cannot be examined"
+    if (( info[nlink] > 1 )); then
+      dotfiles_edit_class_basis="$inventory classifies $relative as private, but it has ${info[nlink]} hard links whose other names cannot be classified"
+      answer=unclassified
+    fi
+  fi
+  REPLY="$answer"
+}
+
+# Sets REPLY to DEVICE:INODE of NAME itself (lstat), or returns 1.
+dotfiles_edit_identity_of() {
+  emulate -L zsh
+  zmodload -F zsh/stat b:zstat 2>/dev/null || die 'the zsh/stat module is required'
+  local -A info
+  zstat -L -H info -- "$1" 2>/dev/null || return 1
+  REPLY="${info[device]}:${info[inode]}"
+}
+
+# Sets REPLY to the identities (dotfiles_edit_identity_of) of the absolute
+# NAME and of every directory above it up to /, or returns 1.
+dotfiles_edit_path_identity() {
+  emulate -L zsh
+  local name="$1"
+  local -a ids
+  while :; do
+    dotfiles_edit_identity_of "$name" || return 1
+    ids+=("$name=$REPLY")
+    [[ "$name" != / ]] || break
+    name="${name:h}"
+  done
+  REPLY="${(pj:\0:)ids}"
+}
+
+# dotfiles_edit_guard IMPLICIT PUBLIC
+# Records the identity of the selected file and of every directory above it,
+# and its class, then enforces the public guard: a private file is always
+# allowed; an exported or unclassified one needs an explicit destination
+# (IMPLICIT 0) and --public.
+dotfiles_edit_guard() {
+  emulate -L zsh
+  local implicit="$1" public="$2" file="$dotfiles_edit_file"
+  dotfiles_edit_identity_of "$file" || die "file not found: $file"
+  typeset -g dotfiles_edit_selected="$file" dotfiles_edit_identity="$REPLY"
+  dotfiles_edit_path_identity "$file" || die "file not found: $file"
+  typeset -g dotfiles_edit_path_ids="$REPLY"
+  dotfiles_edit_classify "$file"
+  typeset -g dotfiles_edit_class="$REPLY"
+  case "$dotfiles_edit_class" in
+    private) return 0 ;;
+    exported)
+      (( ! implicit )) \
+        || die "the default destination is exported to the public repository: $file ($dotfiles_edit_class_basis); name it with --layer-root, --source or --file and add --public to write there"
+      (( public )) \
+        || die "$file is exported to the public repository ($dotfiles_edit_class_basis); add --public to write there" ;;
+    *)
+      (( ! implicit )) \
+        || die "the default destination is not known to be private: $file ($dotfiles_edit_class_basis); name it with --layer-root, --source or --file and add --public to write there"
+      (( public )) \
+        || die "cannot tell whether $file is published ($dotfiles_edit_class_basis); add --public to write there" ;;
+  esac
+}
+
+# dotfiles_edit_confirm_target [FD]
+# Dies unless the class of the selected file is unchanged, the selected path
+# still resolves to itself (no directory above it was replaced by a symlink
+# or moved), the file and every directory above it are still the same
+# (device and inode), and FILE as prepared for Git still names it. With FD,
+# the open descriptor must be that file too. Runs in every mode, before a
+# preview and around the append.
+# The classification runs first because it starts git and jq; the identity
+# checks after it use only zsh builtins (and a forked subshell for cd), so no
+# external program runs between the last check and the caller's write.
+dotfiles_edit_confirm_target() {
+  emulate -L zsh
+  local fd="${1-}" file="$dotfiles_edit_selected" changed
+  changed="destination changed after it was selected; nothing was written: $file"
+  [[ -n "$file" && -n "$dotfiles_edit_identity" && -n "$dotfiles_edit_path_ids" ]] \
+    || die 'internal error: no destination was selected'
+  [[ "$dotfiles_edit_file" == "$file" && -f "$file" && ! -L "$file" ]] || die "$changed"
+  dotfiles_edit_classify "$file"
+  [[ "$REPLY" == "$dotfiles_edit_class" ]] \
+    || die "destination class changed from $dotfiles_edit_class to $REPLY after it was selected; nothing was written: $file"
+  # Nothing below may start an external program.
+  dotfiles_edit_canonical_path -f "$file" || die "$changed"
+  [[ "$REPLY" == "$file" ]] || die "$changed"
+  dotfiles_edit_path_identity "$file" || die "$changed"
+  [[ "$REPLY" == "$dotfiles_edit_path_ids" ]] || die "$changed"
+  if [[ -n "$fd" ]]; then
+    local -A info
+    zstat -H info -f "$fd" 2>/dev/null || die "$changed"
+    [[ "${info[device]}:${info[inode]}" == "$dotfiles_edit_identity" ]] || die "$changed"
+  fi
+}
+
+# dotfiles_edit_append TEXT
+# Appends TEXT to the selected file after dotfiles_edit_confirm_target, through
+# a descriptor opened without following a symlink or creating a file. The
+# whole check runs again with the open descriptor, so the path that was
+# opened still resolves, component by component, to the selected file.
+dotfiles_edit_append() {
+  emulate -L zsh
+  local text="$1" fd
+  zmodload -F zsh/system b:sysopen 2>/dev/null || die 'the zsh/system module is required'
+  dotfiles_edit_confirm_target
+  sysopen -a -w -o nofollow -u fd -- "$dotfiles_edit_selected" 2>/dev/null \
+    || die "cannot open the destination for appending; nothing was written: $dotfiles_edit_selected"
+  dotfiles_edit_confirm_target "$fd"
+  print -rn -- "$text" >&$fd || die "appending to $dotfiles_edit_selected failed"
+  exec {fd}>&-
+}
+
+# dotfiles_edit_select_file LAYER FILE RELATIVE [SOURCE KIND [PUBLIC]]
+# Selects the target from --layer-root LAYER, --file FILE or --source SOURCE;
+# without any of them, from the writer.default_source registry entry as if
+# it were SOURCE. RELATIVE is the standard include under a layer. With SOURCE
+# and no FILE, ROOT/${RELATIVE:h}/zz-SOURCE-KIND.sh wins over ROOT/RELATIVE
+# when it exists. PUBLIC is 1 for --public. Then dotfiles_edit_guard checks
+# the final file.
 # Sets dotfiles_edit_file (canonical) and dotfiles_edit_layer (the canonical
 # selected root, or empty for FILE alone).
 dotfiles_edit_select_file() {
   emulate -L zsh
-  local layer="$1" file="$2" relative="$3" source_id="${4-}" kind="${5-}"
-  local resolved_layer='' owning_root candidate
-  [[ -n "$layer" || -n "$file" || -n "$source_id" ]] \
-    || die 'specify --layer-root, --source or --file'
+  local layer="$1" file="$2" relative="$3" source_id="${4-}" kind="${5-}" public="${6:-0}"
+  local resolved_layer='' owning_root candidate implicit=0
+  if [[ -z "$layer" && -z "$file" && -z "$source_id" ]]; then
+    dotfiles_edit_default_source
+    source_id="$REPLY" implicit=1
+  fi
   [[ -z "$layer" || -z "$source_id" ]] \
     || die '--source cannot be combined with --layer-root'
   if [[ -n "$source_id" ]]; then
@@ -408,35 +681,40 @@ dotfiles_edit_select_file() {
     [[ "$dotfiles_edit_file" == "$resolved_layer/"* ]] \
       || die 'FILE resolves outside the selected layer root'
     if (( $+commands[git] )) &&
-       owning_root="$(git -C "${dotfiles_edit_file:h}" rev-parse --show-toplevel 2>/dev/null)"; then
+       owning_root="$(git --no-optional-locks -C "${dotfiles_edit_file:h}" rev-parse --show-toplevel 2>/dev/null)"; then
       [[ "${owning_root:A}" == "$resolved_layer" ]] \
         || die 'FILE belongs to a different Git repository than the selected layer root'
     fi
   fi
+  dotfiles_edit_guard "$implicit" "$public"
 }
 
+# Read-only Git preflight. --no-optional-locks keeps git status from
+# refreshing the index, so a refused or previewed run leaves it byte for byte
+# unchanged.
 dotfiles_edit_prepare_git() {
   (( $+commands[git] )) || die 'git is required; use --no-git to append only'
+  local git=(git --no-optional-locks)
   dotfiles_edit_file="${1:A}"
-  dotfiles_edit_root="$(git -C "${dotfiles_edit_file:h}" rev-parse --show-toplevel)" \
+  dotfiles_edit_root="$("${git[@]}" -C "${dotfiles_edit_file:h}" rev-parse --show-toplevel)" \
     || die 'FILE must be in a Git working tree; use --no-git to append only'
   dotfiles_edit_relative="${dotfiles_edit_file#"$dotfiles_edit_root/"}"
-  git -C "$dotfiles_edit_root" --literal-pathspecs ls-files --error-unmatch -- "$dotfiles_edit_relative" >/dev/null 2>&1 \
+  "${git[@]}" -C "$dotfiles_edit_root" --literal-pathspecs ls-files --error-unmatch -- "$dotfiles_edit_relative" >/dev/null 2>&1 \
     || die 'FILE must be tracked; use --no-git to append only'
   local git_state
-  git_state="$(git -C "$dotfiles_edit_root" --literal-pathspecs status --porcelain -- "$dotfiles_edit_relative")" \
+  git_state="$("${git[@]}" -C "$dotfiles_edit_root" --literal-pathspecs status --porcelain -- "$dotfiles_edit_relative")" \
     || die 'cannot check FILE for existing changes'
   [[ -z "$git_state" ]] \
     || die 'FILE has existing changes; commit them first or use --no-git'
-  dotfiles_edit_branch="$(git -C "$dotfiles_edit_root" symbolic-ref --quiet --short HEAD)" \
+  dotfiles_edit_branch="$("${git[@]}" -C "$dotfiles_edit_root" symbolic-ref --quiet --short HEAD)" \
     || die 'cannot push from a detached HEAD; use --no-git to append only'
-  dotfiles_edit_remote="$(git -C "$dotfiles_edit_root" config --get "branch.$dotfiles_edit_branch.pushRemote")" \
-    || dotfiles_edit_remote="$(git -C "$dotfiles_edit_root" config --get remote.pushDefault)" \
-    || dotfiles_edit_remote="$(git -C "$dotfiles_edit_root" config --get "branch.$dotfiles_edit_branch.remote")" \
+  dotfiles_edit_remote="$("${git[@]}" -C "$dotfiles_edit_root" config --get "branch.$dotfiles_edit_branch.pushRemote")" \
+    || dotfiles_edit_remote="$("${git[@]}" -C "$dotfiles_edit_root" config --get remote.pushDefault)" \
+    || dotfiles_edit_remote="$("${git[@]}" -C "$dotfiles_edit_root" config --get "branch.$dotfiles_edit_branch.remote")" \
     || dotfiles_edit_remote=origin
   [[ "$dotfiles_edit_remote" != . ]] \
     || die 'push remote is local (.); configure a push remote or use --no-git'
-  git -C "$dotfiles_edit_root" remote get-url --push --all "$dotfiles_edit_remote" >/dev/null \
+  "${git[@]}" -C "$dotfiles_edit_root" remote get-url --push --all "$dotfiles_edit_remote" >/dev/null \
     || die 'no push remote configured; use --no-git to append only'
 }
 

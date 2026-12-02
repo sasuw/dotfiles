@@ -1,11 +1,10 @@
 #!/bin/bash
 
-# Directories to check
-DIR1="/usr/local/go"
-FILE1="/usr/local/bin/go"
-# Check if go directory exist
-if [[ -d "$DIR1" || -f "$FILE1" ]]; then
+# Select golang where a Go toolchain exists: the Linux tarball layout
+# (/usr/local/go or /usr/local/bin/go), the account's ~/.local/bin/go (macOS),
+# or any go on PATH. The explicit ~/.local/bin/go check keeps selection
+# independent of the PATH of the shell that runs discovery.
+if [[ -d /usr/local/go || -f /usr/local/bin/go || -x "$HOME/.local/bin/go" ]]; then
   exit 0
-else
-  exit 1
 fi
+command -v go >/dev/null 2>&1

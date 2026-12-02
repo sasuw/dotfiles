@@ -70,7 +70,9 @@ class PathTests(unittest.TestCase):
 
     def tool(self, *args, git=False, script=None, file=None, env=None):
         options = [] if git else ["--no-git"]
-        options += ["--file", self.file if file is None else file]
+        # The fixture file is in no export inventory or public clone, so it
+        # is unclassified and an explicit write needs --public.
+        options += ["--public", "--file", self.file if file is None else file]
         return self.call(
             [ZSH, "-f", SCRIPT if script is None else script, *options, *args], env=env
         )
@@ -241,7 +243,7 @@ class PathTests(unittest.TestCase):
     def test_file_equals_option_delimiter_and_prepend_duplicate(self):
         target = self.directory("-directory", home=False)
         result = self.call(
-            [ZSH, "-f", SCRIPT, "--no-git", f"--file={self.file}",
+            [ZSH, "-f", SCRIPT, "--no-git", "--public", f"--file={self.file}",
              "--prepend", "--", "-directory"]
         )
         self.success(result)
@@ -257,7 +259,7 @@ class PathTests(unittest.TestCase):
                 cwd = self.root / name
                 cwd.mkdir()
                 result = self.call(
-                    [ZSH, "-f", SCRIPT, "--no-git", "-f", self.file, "."], cwd=cwd
+                    [ZSH, "-f", SCRIPT, "--no-git", "--public", "-f", self.file, "."], cwd=cwd
                 )
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("resolved DIRECTORY", result.stderr)
@@ -267,7 +269,7 @@ class PathTests(unittest.TestCase):
         stowed = self.home / ".bin/add_to_path.sh"
         stowed.parent.mkdir()
         stowed.symlink_to(script)
-        result = self.call([ZSH, "-f", stowed, "--no-git", "--layer-root", self.repo,
+        result = self.call([ZSH, "-f", stowed, "--no-git", "--public", "--layer-root", self.repo,
                             self.directory()])
         self.success(result)
         self.assertIn("if [ -d", self.file.read_text())

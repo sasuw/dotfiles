@@ -3,10 +3,18 @@
 
 Every run gets a private HOME, ZDOTDIR and XDG directories inside the fixture,
 so no caller startup file or source registry is read.
+
+The fixture repositories carry no export inventory and no public-export
+marker, so their files are unclassified and an explicit write needs --public.
+call() passes it unless public=False; GuardTests covers the default source
+and the public guard with classified fixtures.
 """
 
+import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -36,7 +44,7 @@ class DestinationTests(unittest.TestCase):
         self.home = self.root / 'home'
         self.home.mkdir()
         self.xdg_config = self.root / 'xdg-config'
-        self.registry = self.xdg_config / 'dotfiletracker/config'
+        self.registry = self.xdg_config / 'envmaker/config'
         self.registry.parent.mkdir(parents=True)
         # Only the tool search path is inherited: HOME, startup files, every
         # XDG directory and Git configuration point into the fixture.
@@ -109,9 +117,11 @@ class DestinationTests(unittest.TestCase):
     def call(self, script, *args, **kwargs):
         return self.run_writer(BIN / script, *args, **kwargs)
 
-    def run_writer(self, path, *args, cwd=None, env=None, startup=False):
+    def run_writer(self, path, *args, cwd=None, env=None, startup=False, public=True):
         # startup=True drops -f, so zsh reads the fixture ZDOTDIR/.zshenv.
         flags = [] if startup else ['-f']
+        if public:
+            args = ('--public', *args)
         return subprocess.run(['zsh', *flags, str(path), *map(str, args)],
                               env=self.env if env is None else env,
                               cwd=self.root if cwd is None else cwd,
@@ -153,9 +163,15 @@ class DestinationTests(unittest.TestCase):
         return repo
 
     def state(self, *repos, registry=False):
-        """Files, HEAD, index state and remote refs of each repository."""
+        """Files, raw index bytes, HEAD, index state and remote refs of each repository.
+
+        The raw index is read first and Git runs without optional locks, so
+        this snapshot never refreshes the index it compares.
+        """
         result = {}
         for repo in repos:
+            index = repo / '.git/index'
+            raw_index = index.read_bytes() if index.is_file() else None
             files = {}
             for directory, subdirs, names in os.walk(repo):
                 subdirs[:] = [d for d in subdirs if d != '.git']
@@ -167,9 +183,11 @@ class DestinationTests(unittest.TestCase):
             for remote in self.git(repo, 'remote').split():
                 url = self.git(repo, 'remote', 'get-url', remote)
                 remotes[remote] = self.git(url, 'for-each-ref')
-            result[str(repo)] = (files, self.git(repo, 'rev-parse', 'HEAD'),
-                                 self.git(repo, 'status', '--porcelain'),
-                                 self.git(repo, 'diff', '--cached', '--name-only'), remotes)
+            result[str(repo)] = (files, raw_index, self.git(repo, 'rev-parse', 'HEAD'),
+                                 self.git(repo, 'symbolic-ref', '-q', 'HEAD'),
+                                 self.git(repo, '--no-optional-locks', 'status', '--porcelain'),
+                                 self.git(repo, '--no-optional-locks', 'diff', '--cached',
+                                          '--name-only'), remotes)
         if registry:
             result['registry'] = self.registry.read_bytes()
         return result
@@ -264,7 +282,7 @@ class DestinationTests(unittest.TestCase):
                 self.assertIn('needs a source ID', result.stderr)
 
     def test_no_implicit_destination_with_registry(self):
-        """I1: a registry never selects a source by itself."""
+        """I1: without writer.default_source, a registry selects no source."""
         generic, personal = self.two_sources()
         before = self.state(generic, personal, registry=True)
         for script in ('add_to_path.sh', 'add_function_for_cmd.sh'):
@@ -709,6 +727,12 @@ class DestinationTests(unittest.TestCase):
                     if root is None:
                         self.assertEqual(result.returncode, 1, result.stdout)
                         self.assertIn('layer root must be an existing directory', result.stderr)
+                    elif scans and not os.access(root, os.R_OK):
+                        # A selected root that cannot be listed would leave
+                        # the duplicate scan incomplete.
+                        self.assertEqual(result.returncode, 1, result.stdout)
+                        self.assertIn('duplicate scan is incomplete: directory needs read and '
+                                      f'search permission: {root}', result.stderr)
                     elif os.path.isfile(include):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn(f'Would append to {include}:', result.stdout)
@@ -868,6 +892,1221 @@ class DestinationTests(unittest.TestCase):
                                    '--source=first', *self.args_for(script))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f'Would append to {target}:', result.stdout)
+
+
+MARKER = '.dotfiles-public-export'
+INVENTORY = 'docs/plans/public_release_inventory.json'
+SCRIPTS = ('add_to_path.sh', 'add_function_for_cmd.sh')
+PATHS_ZZ = zz_relative('add_to_path.sh', 'personal')
+ALIAS_ZZ = zz_relative('add_function_for_cmd.sh', 'personal')
+MODES = ([], ['--dry-run'], ['--no-git'])
+
+
+class GuardTests(unittest.TestCase):
+    """writer.default_source and the public guard (classified fixtures).
+
+    Each script gets four sources: 'mixed' carries an export inventory with
+    both layers (standard includes exported, zz-mixed-* private,
+    unlisted.sh without a row), 'public' carries the public-export marker,
+    'plain' carries neither and 'personal' only private zz-personal-* rows.
+    """
+
+    # The fixture and its helpers, without re-running DestinationTests' tests.
+    git = DestinationTests.git
+    call = DestinationTests.call
+    run_writer = DestinationTests.run_writer
+    write_registry = DestinationTests.write_registry
+    args_for = DestinationTests.args_for
+    make_source = DestinationTests.make_source
+    state = DestinationTests.state
+
+    def setUp(self):
+        DestinationTests.setUp(self)
+        self.mixed = self.classified_source(
+            'mixed', exported=[PATH_REL, ALIAS_REL],
+            private=[zz_relative(s, 'mixed') for s in SCRIPTS], unlisted=['unlisted.sh'])
+        self.personal = self.classified_source(
+            'personal', exported=[],
+            private=[zz_relative(s, 'personal') for s in SCRIPTS])
+        self.public = self.make_source('public', [PATH_REL, ALIAS_REL, MARKER], remote=True)
+        self.plain = self.make_source('plain', [PATH_REL, ALIAS_REL], remote=True)
+        self.links = self.root / 'links'
+        self.links.mkdir()
+        self.sources = (self.mixed, self.personal, self.public, self.plain)
+
+    def classified_source(self, name, *, exported, private, unlisted=()):
+        repo = self.make_source(name, [*exported, *private, *unlisted, INVENTORY], remote=True)
+        rows = ([{'source': f, 'layer': 'generic', 'destination': f} for f in exported]
+                + [{'source': f, 'layer': 'personal', 'destination': None} for f in private]
+                + [{'source': INVENTORY, 'layer': 'personal', 'destination': None}])
+        (repo / INVENTORY).write_text(json.dumps({'version': 1, 'files': rows}, indent=1) + '\n')
+        self.git(repo, 'commit', '-qam', 'inventory')
+        self.git(repo, 'push', '-q', 'origin', 'main')
+        return repo
+
+    def registry_for(self, *, default=None, order=None):
+        order = order or ('mixed', 'personal', 'public', 'plain')
+        repos = {repo.name: repo for repo in self.sources}
+        lines = [f'source.{name}={repos[name]}' for name in order]
+        if default is not None:
+            lines.append(f'writer.default_source={default}')
+        self.write_registry(*lines)
+
+    def snapshot(self):
+        return self.state(*self.sources, registry=self.registry.exists())
+
+    def expect_denied(self, script, flags, options, text, *, public):
+        """Exit 1 with TEXT; bytes, HEAD, index, branch and remotes unchanged."""
+        before = self.snapshot()
+        result = self.call(script, *flags, *options, *self.args_for(script), public=public)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(text, result.stderr)
+        self.assertNotIn('Appended', result.stdout)
+        self.assertNotIn('Would append', result.stdout)
+        self.assertEqual(self.snapshot(), before)
+
+    def expect_preview(self, script, flags, options, target, *, public):
+        before = self.snapshot()
+        result = self.call(script, '--dry-run', *flags, *options, *self.args_for(script),
+                           public=public)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f'Would append to {target}:', result.stdout)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_default_source_selects_the_configured_root(self):
+        """writer.default_source writes, commits and pushes only that source."""
+        self.registry_for(default='personal')
+        for script in SCRIPTS:
+            relative = zz_relative(script, 'personal')
+            with self.subTest(script=script, mode='preview'):
+                self.expect_preview(script, [], [], self.personal / relative, public=False)
+                self.expect_preview(script, ['--no-git'], [], self.personal / relative,
+                                    public=False)
+            with self.subTest(script=script, mode='git'):
+                others = self.state(self.mixed, self.public, self.plain)
+                head = self.git(self.personal, 'rev-parse', 'HEAD')
+                result = self.call(script, *self.args_for(script, 'default'), public=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'Appended to {self.personal / relative}', result.stdout)
+                self.assertEqual(self.git(self.personal, 'rev-parse', 'HEAD~1'), head)
+                self.assertEqual(self.git(self.personal, 'diff-tree', '--no-commit-id',
+                                          '--name-only', '-r', 'HEAD'), relative)
+                self.assertEqual(self.git(self.personal, 'status', '--porcelain'), '')
+                self.assertEqual(self.git(self.root / 'personal-remote.git', 'rev-parse', 'main'),
+                                 self.git(self.personal, 'rev-parse', 'HEAD'))
+                self.assertEqual(self.state(self.mixed, self.public, self.plain), others)
+
+    def test_registry_location_follows_xdg_config_home(self):
+        """The registry is XDG_CONFIG_HOME/envmaker/config, else HOME/.config/envmaker/config.
+
+        An empty XDG_CONFIG_HOME counts as unset. A registry at the location
+        the environment does not select is not read, so no default source
+        applies and the run is refused without a change.
+        """
+        self.registry_for(default='personal')
+        text = self.registry.read_text()
+        self.registry.unlink()
+        home_registry = self.home / '.config/envmaker/config'
+        home_registry.parent.mkdir(parents=True)
+        unset = {k: v for k, v in self.env.items() if k != 'XDG_CONFIG_HOME'}
+        empty = dict(self.env, XDG_CONFIG_HOME='')
+        for label, registry, env, selected in (
+                ('custom root', self.registry, self.env, True),
+                ('custom root, registry only under HOME', home_registry, self.env, False),
+                ('unset root', home_registry, unset, True),
+                ('unset root, registry only in the custom root', self.registry, unset, False),
+                ('empty root', home_registry, empty, True),
+                ('empty root, registry only in the custom root', self.registry, empty, False)):
+            registry.write_text(text)
+            for script in SCRIPTS:
+                with self.subTest(case=label, script=script):
+                    before = self.state(*self.sources)
+                    result = self.call(script, '--dry-run', '--no-git', *self.args_for(script),
+                                       env=env, public=False)
+                    if selected:
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        target = self.personal / zz_relative(script, 'personal')
+                        self.assertIn(f'Would append to {target}:', result.stdout)
+                    else:
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertIn('specify --layer-root, --source or --file', result.stderr)
+                        self.assertNotIn('Would append', result.stdout)
+                    self.assertEqual(self.state(*self.sources), before)
+            registry.unlink()
+
+    def test_explicit_destinations_take_precedence(self):
+        """--source, --layer-root and --file win over writer.default_source."""
+        self.registry_for(default='personal')
+        for script in SCRIPTS:
+            private = self.mixed / zz_relative(script, 'mixed')
+            exported = self.mixed / standard_relative(script)
+            for options, target, public in (
+                    (['--source', 'mixed'], private, False),
+                    (['--file', private], private, False),
+                    (['--layer-root', self.mixed, '--file', private], private, False),
+                    (['--layer-root', self.mixed], exported, True),
+                    (['--source', 'public'], self.public / standard_relative(script), True),
+                    (['--file', self.plain / standard_relative(script)],
+                     self.plain / standard_relative(script), True)):
+                with self.subTest(script=script, options=options):
+                    self.expect_preview(script, ['--no-git'], options, target, public=public)
+
+    def test_missing_blank_and_invalid_default(self):
+        """No default refuses as before; an invalid one fails without fallback."""
+        missing = 'specify --layer-root, --source or --file'
+        repos = {repo.name: repo for repo in self.sources}
+        stack = [f'source.{name}={repo}' for name, repo in repos.items()]
+        cases = [
+            ('no registry', None, missing),
+            ('no key', stack, missing),
+            ('empty value', [*stack, 'writer.default_source='], missing),
+            ('empty quotes', [*stack, 'writer.default_source=""'], missing),
+            ('blank value', [*stack, 'writer.default_source=   '], missing),
+            ('blank in quotes', [*stack, "writer.default_source='  '"], missing),
+            ('unknown ID', [*stack, 'writer.default_source=absent'],
+             'writer.default_source names an unknown source: absent'),
+            ('invalid ID', [*stack, 'writer.default_source=per sonal'],
+             'invalid writer.default_source'),
+            ('leading dash', [*stack, 'writer.default_source=-personal'],
+             'invalid writer.default_source'),
+            ('path value', [*stack, f'writer.default_source={self.personal}'],
+             'invalid writer.default_source'),
+            ('repeated key', [*stack, 'writer.default_source=personal',
+                              'writer.default_source=personal'], 'more than once'),
+            ('legacy registry', [f'dotfiles_dir={self.personal}',
+                                 'writer.default_source=personal'],
+             'writer.default_source requires stack configuration'),
+            ('invalid registry', [*stack, f'source.gone={self.root / "gone"}',
+                                  'writer.default_source=personal'],
+             'writer.default_source cannot be read: source directory not found (gone)'),
+        ]
+        for label, lines, text in cases:
+            if lines is None:
+                if self.registry.exists():
+                    self.registry.unlink()
+            else:
+                self.write_registry(*lines)
+            for script in SCRIPTS:
+                for flags in MODES:
+                    with self.subTest(case=label, script=script, flags=flags):
+                        self.expect_denied(script, flags, [], text, public=False)
+                        # --public never turns a missing default into a destination.
+                        self.expect_denied(script, flags, [], text, public=True)
+        # A default source without an include fails; no other root is used.
+        empty = self.make_source('empty', ['README'])
+        self.write_registry(*stack, f'source.empty={empty}', 'writer.default_source=empty')
+        for script in SCRIPTS:
+            with self.subTest(case='default without include', script=script):
+                self.expect_denied(script, ['--no-git'], [], 'source empty has no include',
+                                   public=False)
+        # An unused invalid default does not block an explicit destination.
+        self.write_registry(*stack, 'writer.default_source=absent')
+        for script in SCRIPTS:
+            with self.subTest(case='explicit with unknown default', script=script):
+                self.expect_preview(script, ['--no-git'], ['--source', 'personal'],
+                                    self.personal / zz_relative(script, 'personal'),
+                                    public=False)
+
+    def test_generic_only_and_reordered_stacks(self):
+        """Registry order never makes a source the default; the guard still applies."""
+        self.write_registry(f'source.public={self.public}', 'writer.default_source=public')
+        for script in SCRIPTS:
+            target = self.public / standard_relative(script)
+            for flags in MODES:
+                for public in (False, True):
+                    with self.subTest(stack='generic only', script=script, flags=flags,
+                                      public=public):
+                        self.expect_denied(script, flags, [],
+                                           'the default destination is exported', public=public)
+            with self.subTest(stack='generic only', script=script, explicit=True):
+                self.expect_denied(script, ['--no-git'], ['--source', 'public'],
+                                   'is exported to the public repository', public=False)
+                self.expect_preview(script, ['--no-git'], ['--source', 'public'], target,
+                                    public=True)
+        for order in (('personal', 'public'), ('public', 'personal'),
+                      ('plain', 'mixed', 'personal', 'public')):
+            for default, allowed in (('personal', True), ('public', False), ('plain', False),
+                                     ('mixed', True)):
+                if default not in order:
+                    continue
+                self.registry_for(default=default, order=order)
+                for script in SCRIPTS:
+                    with self.subTest(order=order, default=default, script=script):
+                        repo = {r.name: r for r in self.sources}[default]
+                        if allowed:
+                            self.expect_preview(script, ['--no-git'], [],
+                                                repo / zz_relative(script, default), public=False)
+                        else:
+                            self.expect_denied(script, ['--no-git'], [], 'the default destination',
+                                               public=False)
+
+    def targets(self, script):
+        """(label, class, selector options) for every way to reach each class."""
+        standard = standard_relative(script)
+        zz = zz_relative(script, 'mixed')
+        link = self.links / script
+        cases = []
+        for name, repo, relative, cls in (
+                ('mixed-exported', self.mixed, standard, 'exported'),
+                ('mixed-private', self.mixed, zz, 'private'),
+                ('mixed-unlisted', self.mixed, 'unlisted.sh', 'unclassified'),
+                ('public', self.public, standard, 'exported'),
+                ('plain', self.plain, standard, 'unclassified')):
+            target = repo / relative
+            cases.append((f'{name} --file', cls, ['--file', target], target))
+            cases.append((f'{name} --layer-root --file', cls,
+                          ['--layer-root', repo, '--file', target], target))
+            cases.append((f'{name} --source --file', cls,
+                          ['--source', repo.name, '--file', target], target))
+            spelled = self.links / f'{name}-file'
+            spelled.symlink_to(target)
+            cases.append((f'{name} --file via symlink', cls, ['--file', spelled], target))
+            root_link = self.links / f'{name}-root'
+            if not root_link.exists():
+                root_link.symlink_to(repo)
+            cases.append((f'{name} --layer-root via symlink --file', cls,
+                          ['--layer-root', root_link, '--file', root_link / relative], target))
+            if relative == standard:
+                cases.append((f'{name} --layer-root', cls, ['--layer-root', repo], target))
+                cases.append((f'{name} --layer-root via symlink', cls,
+                              ['--layer-root', root_link], target))
+        cases.append(('mixed --source (zz include)', 'private', ['--source', 'mixed'],
+                      self.mixed / zz))
+        cases.append(('public --source', 'exported', ['--source', 'public'],
+                      self.public / standard))
+        cases.append(('plain --source', 'unclassified', ['--source', 'plain'],
+                      self.plain / standard))
+        # A private-looking name in the mixed checkout that links to the public
+        # clone: the final file decides, not the inventory row of the link.
+        link.symlink_to(self.public / standard)
+        smuggled = self.mixed / f'smuggled-{script}'
+        smuggled.symlink_to(self.public / standard)
+        cases.append(('symlink to public --file', 'exported', ['--file', link],
+                      self.public / standard))
+        cases.append(('mixed name linking to public --file', 'exported', ['--file', smuggled],
+                      self.public / standard))
+        return cases
+
+    def test_public_guard_matrix(self):
+        """Every selector and class: allowed iff private, or explicit with --public."""
+        for script in SCRIPTS:
+            # The registry is set per script so symlinked sources resolve too.
+            self.registry_for()
+            for label, cls, options, target in self.targets(script):
+                for public in (False, True):
+                    allowed = cls == 'private' or public
+                    for flags in MODES:
+                        with self.subTest(script=script, target=label, public=public,
+                                          flags=flags):
+                            if allowed:
+                                self.expect_preview(script, [f for f in flags if f != '--dry-run'],
+                                                    options, target, public=public)
+                            else:
+                                text = ('is exported to the public repository' if cls == 'exported'
+                                        else 'cannot tell whether')
+                                self.expect_denied(script, flags, options, text, public=public)
+            for path in self.links.iterdir():
+                path.unlink()
+
+    def test_default_reaching_each_class(self):
+        """The default selects a private file only; exported and unclassified fail."""
+        for default, cls in (('mixed', 'private'), ('public', 'exported'),
+                             ('plain', 'unclassified')):
+            self.registry_for(default=default)
+            for script in SCRIPTS:
+                for public in (False, True):
+                    for flags in MODES:
+                        with self.subTest(default=default, script=script, public=public,
+                                          flags=flags):
+                            if cls == 'private':
+                                self.expect_preview(
+                                    script, [f for f in flags if f != '--dry-run'], [],
+                                    self.mixed / zz_relative(script, 'mixed'), public=public)
+                            else:
+                                text = ('the default destination is exported' if cls == 'exported'
+                                        else 'the default destination is not known to be private')
+                                self.expect_denied(script, flags, [], text, public=public)
+        # The zz include missing, the default falls back to the exported standard
+        # include of the same root and is refused, never another root.
+        (self.mixed / zz_relative('add_to_path.sh', 'mixed')).unlink()
+        (self.mixed / zz_relative('add_function_for_cmd.sh', 'mixed')).unlink()
+        self.git(self.mixed, 'commit', '-qam', 'drop zz includes')
+        self.registry_for(default='mixed')
+        for script in SCRIPTS:
+            with self.subTest(case='fallback to exported include', script=script):
+                self.expect_denied(script, ['--no-git'], [], 'the default destination is exported',
+                                   public=True)
+
+    def test_allowed_and_denied_writes(self):
+        """Real appends: a private target changes, a denied public one never does."""
+        self.registry_for(default='mixed')
+        for script in SCRIPTS:
+            private = self.mixed / zz_relative(script, 'mixed')
+            exported = self.mixed / standard_relative(script)
+            for flags in ([], ['--no-git']):
+                with self.subTest(script=script, flags=flags, case='denied'):
+                    self.expect_denied(script, flags, ['--file', exported],
+                                       'is exported to the public repository', public=False)
+                with self.subTest(script=script, flags=flags, case='allowed'):
+                    before = private.read_bytes()
+                    result = self.call(script, *flags, '--file', private,
+                                       *self.args_for(script, f'allowed{len(flags)}'),
+                                       public=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(private.read_bytes().startswith(before))
+                    self.assertNotEqual(private.read_bytes(), before)
+                    if '--no-git' in flags:
+                        self.git(self.mixed, 'commit', '-qam', 'keep')
+            with self.subTest(script=script, case='explicit --public'):
+                before = exported.read_bytes()
+                result = self.call(script, '--no-git', '--file', exported,
+                                   *self.args_for(script, 'public'), public=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotEqual(exported.read_bytes(), before)
+                self.git(self.mixed, 'commit', '-qam', 'keep')
+
+    def mutating_tail(self, action):
+        """A tail that changes the target once, after selection, then runs tail."""
+        tools = self.root / f'tools-{action}'
+        tools.mkdir()
+        real = shutil.which('tail', path=self.env['PATH'])
+        script = tools / 'tail'
+        script.write_text(
+            '#!/bin/sh\n'
+            'set -e\n'
+            'if [ ! -e "$MUTATION_DONE" ]; then\n'
+            '  : > "$MUTATION_DONE"\n'
+            '  t=$MUTATION_TARGET d=${MUTATION_TARGET%/*} n=${MUTATION_TARGET##*/}\n'
+            '  case "$MUTATION" in\n'
+            '    swap) cp -p "$t" "$t.new" && mv -f "$t.new" "$t" ;;\n'
+            '    link) mv -f "$t" "$t.moved" && ln -s "$MUTATION_LINK" "$t" ;;\n'
+            '    marker) : > "$MUTATION_ROOT/.dotfiles-public-export" ;;\n'
+            '    marker-touch) : > "$MUTATION_ROOT/.dotfiles-public-export"'
+            ' && touch -t 203001010000 "$t" ;;\n'
+            '    hardlink) ln "$t" "$MUTATION_ELSEWHERE/$n" ;;\n'
+            '    parent-symlink) mv "$d" "$MUTATION_ELSEWHERE/moved" &&'
+            ' ln -s "$MUTATION_ELSEWHERE/moved" "$d" ;;\n'
+            '    parent-recreated) mv "$d" "$MUTATION_ELSEWHERE/moved" && mkdir "$d" &&'
+            ' mv "$MUTATION_ELSEWHERE/moved/$n" "$t" ;;\n'
+            '    parent-outside) mv "$d" "$MUTATION_OUTSIDE/moved" &&'
+            ' ln -s "$MUTATION_OUTSIDE/moved" "$d" ;;\n'
+            '  esac\n'
+            'fi\n'
+            f'exec {real} "$@"\n')
+        script.chmod(0o755)
+        return tools
+
+    # parent-symlink moves the include directory into the marked checkout,
+    # parent-outside into a plain directory outside every checkout; both leave
+    # a symlink at the old name, and the file keeps its inode.
+    ACTIONS = ('swap', 'link', 'marker', 'marker-touch', 'hardlink', 'parent-symlink',
+               'parent-outside', 'parent-recreated')
+
+    def test_change_between_selection_and_use(self):
+        """A target swapped, relinked, reclassified or moved after selection is refused.
+
+        Each repository also holds a staged and an unstaged change; a refusal
+        leaves the raw index, the file bytes, HEAD and the branch unchanged.
+        """
+        for script in SCRIPTS:
+            for action in self.ACTIONS:
+                for flags in MODES:
+                    with self.subTest(script=script, action=action, flags=flags):
+                        name = f'race-{script[:6]}-{action}-{len(flags)}{"".join(flags)}'
+                        repo = self.classified_source(
+                            name, exported=[], private=[zz_relative(script, 'race')],
+                            unlisted=['staged.sh', 'unstaged.sh'])
+                        (repo / 'staged.sh').write_text('# staged change\n')
+                        self.git(repo, 'add', 'staged.sh')
+                        (repo / 'unstaged.sh').write_text('# unstaged change\n')
+                        target = repo / zz_relative(script, 'race')
+                        elsewhere = self.public / f'elsewhere-{name}'
+                        elsewhere.mkdir()
+                        outside = self.root / f'outside-{name}'
+                        outside.mkdir()
+                        public_before = self.state(self.public)
+                        original = target.read_bytes()
+                        before = self.state(repo)
+                        index_before = (repo / '.git/index').read_bytes()
+                        tools = self.mutating_tail(f'{action}-{repo.name}')
+                        env = dict(self.env, PATH=f'{tools}:{self.env["PATH"]}',
+                                   MUTATION=action, MUTATION_TARGET=str(target),
+                                   MUTATION_LINK=str(self.public / standard_relative(script)),
+                                   MUTATION_ROOT=str(repo), MUTATION_ELSEWHERE=str(elsewhere),
+                                   MUTATION_OUTSIDE=str(outside),
+                                   MUTATION_DONE=str(self.root / f'done-{repo.name}'))
+                        if self.registry.exists():
+                            self.registry.unlink()
+                        result = self.call(script, *flags, '--file', target,
+                                           *self.args_for(script), env=env, public=False)
+                        index_after = (repo / '.git/index').read_bytes()
+                        self.assertTrue((self.root / f'done-{repo.name}').exists())
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertNotIn('Appended', result.stdout)
+                        self.assertNotIn('Would append', result.stdout)
+                        if action == 'parent-symlink' and '--no-git' not in flags:
+                            # Git preflight resolves the moved, untracked file first.
+                            self.assertIn('FILE must be tracked', result.stderr)
+                        elif action == 'parent-outside' and '--no-git' not in flags:
+                            self.assertIn('FILE must be in a Git working tree', result.stderr)
+                        else:
+                            self.assertIn('after it was selected; nothing was written',
+                                          result.stderr)
+                        self.assertEqual(index_after, index_before)
+                        moved = {'link': target.with_name(target.name + '.moved'),
+                                 'hardlink': elsewhere / target.name,
+                                 'parent-symlink': elsewhere / 'moved' / target.name,
+                                 'parent-outside': outside / 'moved' / target.name}
+                        self.assertEqual(moved.get(action, target).read_bytes(), original)
+                        after = self.state(repo)[str(repo)]
+                        # The fixture's own changes show in the files and in git
+                        # status; the raw index, HEAD, branch, staged names and
+                        # remote refs must not change.
+                        keep = (1, 2, 3, 5, 6)
+                        self.assertEqual([after[i] for i in keep],
+                                         [before[str(repo)][i] for i in keep])
+                        if action not in ('hardlink', 'parent-symlink', 'parent-outside',
+                                          'parent-recreated'):
+                            self.assertEqual(self.state(self.public), public_before)
+
+    def mutating_jq(self, label):
+        """A jq that runs the real jq, then moves the include directory into the
+        marked checkout on call MUTATION_AT, leaving a symlink at the old name."""
+        tools = self.root / f'jq-{label}'
+        tools.mkdir()
+        real = shutil.which('jq', path=self.env['PATH'])
+        script = tools / 'jq'
+        script.write_text(
+            '#!/bin/sh\n'
+            'n=$(($(cat "$MUTATION_COUNT" 2>/dev/null || echo 0) + 1))\n'
+            'echo "$n" > "$MUTATION_COUNT"\n'
+            f'{real} "$@"\n'
+            'rc=$?\n'
+            'if [ "$n" = "$MUTATION_AT" ]; then\n'
+            '  d=${MUTATION_TARGET%/*}\n'
+            '  mv "$d" "$MUTATION_ELSEWHERE/moved" && ln -s "$MUTATION_ELSEWHERE/moved" "$d"\n'
+            'fi\n'
+            'exit "$rc"\n')
+        script.chmod(0o755)
+        return tools
+
+    def test_change_during_final_classification(self):
+        """A move while the last classification runs is caught before the write.
+
+        jq runs once at selection, once in the final check before the append
+        descriptor is opened and once more with it open; a preview has only
+        the first two. The move happens during the last jq call, so only the
+        identity checks after the classification can catch it.
+        """
+        for script in SCRIPTS:
+            for flags in MODES:
+                with self.subTest(script=script, flags=flags):
+                    name = f'final-{script[:6]}-{len(flags)}{"".join(flags)}'
+                    repo = self.classified_source(
+                        name, exported=[], private=[zz_relative(script, 'final')],
+                        unlisted=['staged.sh'])
+                    (repo / 'staged.sh').write_text('# staged change\n')
+                    self.git(repo, 'add', 'staged.sh')
+                    target = repo / zz_relative(script, 'final')
+                    elsewhere = self.public / f'elsewhere-{name}'
+                    elsewhere.mkdir()
+                    moved = elsewhere / 'moved' / target.name
+                    original = target.read_bytes()
+                    before = self.state(repo)[str(repo)]
+                    last = 2 if '--dry-run' in flags else 3
+                    count = self.root / f'count-{name}'
+                    tools = self.mutating_jq(name)
+                    env = dict(self.env, PATH=f'{tools}:{self.env["PATH"]}',
+                               MUTATION_AT=str(last), MUTATION_COUNT=str(count),
+                               MUTATION_TARGET=str(target), MUTATION_ELSEWHERE=str(elsewhere))
+                    self.write_registry(f'source.final={repo}', 'writer.default_source=final')
+                    result = self.call(script, *flags, *self.args_for(script), env=env,
+                                       public=False)
+                    self.assertEqual(count.read_text().strip(), str(last))
+                    self.assertTrue(moved.is_file(), 'the fixture did not move the directory')
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn('destination changed after it was selected; nothing was written',
+                                  result.stderr)
+                    self.assertNotIn('Appended', result.stdout)
+                    self.assertNotIn('Would append', result.stdout)
+                    self.assertEqual(moved.read_bytes(), original)
+                    after = self.state(repo)[str(repo)]
+                    keep = (1, 2, 3, 5, 6)
+                    self.assertEqual([after[i] for i in keep], [before[i] for i in keep])
+
+    def test_marker_wins_over_nested_inventory(self):
+        """Only the checkout root's inventory counts, and a marker above wins."""
+        def nested_inventory(repo, relative, layer):
+            nested = repo / Path(relative).parent / INVENTORY
+            nested.parent.mkdir(parents=True, exist_ok=True)
+            nested.write_text(json.dumps({'files': [
+                {'source': Path(relative).name, 'layer': layer}]}) + '\n')
+            self.git(repo, 'add', '.')
+            self.git(repo, 'commit', '-qm', 'nested inventory')
+            self.git(repo, 'push', '-q', 'origin', 'main')
+
+        for script in SCRIPTS:
+            standard = standard_relative(script)
+            # A public clone whose include directory carries a private claim.
+            marked = self.make_source(f'marked-{script[:6]}', [standard, MARKER], remote=True)
+            nested_inventory(marked, standard, 'personal')
+            # A root inventory that exports the include, and a nested private claim.
+            rooted = self.classified_source(f'rooted-{script[:6]}', exported=[standard],
+                                            private=[])
+            nested_inventory(rooted, standard, 'personal')
+            # Only a nested private claim: the file stays unclassified.
+            only_nested = self.make_source(f'nested-{script[:6]}', [standard], remote=True)
+            nested_inventory(only_nested, standard, 'personal')
+            # A root private row wins over a nested generic claim.
+            private_root = self.classified_source(f'private-{script[:6]}', exported=[],
+                                                  private=[standard])
+            nested_inventory(private_root, standard, 'generic')
+            self.sources = (*self.sources[:4], marked, rooted, only_nested, private_root)
+            for repo, cls in ((marked, 'exported'), (rooted, 'exported'),
+                              (only_nested, 'unclassified'), (private_root, 'private')):
+                self.write_registry(*(f'source.{r.name}={r}' for r in self.sources),
+                                    f'writer.default_source={repo.name}')
+                target = repo / standard
+                for flags in MODES:
+                    preview_flags = [f for f in flags if f != '--dry-run']
+                    with self.subTest(script=script, repo=repo.name, flags=flags):
+                        if cls == 'private':
+                            self.expect_preview(script, preview_flags, [], target, public=False)
+                            self.expect_preview(script, preview_flags, ['--source', repo.name],
+                                                target, public=False)
+                            continue
+                        text = ('exported to the public repository' if cls == 'exported'
+                                else 'not known to be private')
+                        self.expect_denied(script, flags, [], text, public=False)
+                        self.expect_denied(script, flags, [], text, public=True)
+                        text = ('is exported to the public repository' if cls == 'exported'
+                                else 'cannot tell whether')
+                        for options in (['--source', repo.name], ['--file', target],
+                                        ['--layer-root', repo]):
+                            self.expect_denied(script, flags, options, text, public=False)
+                        # The explicit opt-in still works.
+                        self.expect_preview(script, preview_flags, ['--source', repo.name],
+                                            target, public=True)
+
+    def test_hard_links_are_not_private(self):
+        """A private file that shares its inode with another name is unclassified."""
+        for script in SCRIPTS:
+            private = self.mixed / zz_relative(script, 'mixed')
+            linked = self.public / f'linked-{script}'
+            os.link(private, linked)
+            self.registry_for(default='mixed')
+            for flags in MODES:
+                with self.subTest(script=script, flags=flags):
+                    self.expect_denied(script, flags, [], 'hard links', public=False)
+                    self.expect_denied(script, flags, [], 'hard links', public=True)
+                    for options in (['--source', 'mixed'], ['--file', private],
+                                    ['--file', linked]):
+                        text = ('hard links' if options[-1] != linked
+                                else 'is exported to the public repository')
+                        self.expect_denied(script, flags, options, text, public=False)
+                    self.expect_preview(script, [f for f in flags if f != '--dry-run'],
+                                        ['--file', private], private, public=True)
+            linked.unlink()
+            with self.subTest(script=script, case='link removed'):
+                self.expect_preview(script, ['--no-git'], [], private, public=False)
+
+    def readme_text(self):
+        """The public README, or the exported README.md in the public clone."""
+        for readme in (ROOT / 'export/public/README.md', ROOT / 'README.md'):
+            if readme.is_file() and 'Helper scripts that write configuration' in readme.read_text():
+                return readme.read_text()
+        self.fail('no README with the writer section')
+
+    def readme_section(self):
+        """The ```sh and ```text blocks of the public README writer section."""
+        text = self.readme_text()
+        start = text.index('### Helper scripts that write configuration')
+        section = text[start:re.compile(r'\n#{1,3} ').search(text, start + 1).start()]
+        blocks = []
+        for part in section.split('\n```')[1::2]:
+            kind, _, body = part.partition('\n')
+            blocks.append((kind.strip(), body))
+        return blocks
+
+    def public_layout(self):
+        """HOME with the published checkout ~/dotfiles and ~/dotfiles-personal."""
+        generic = self.home / 'dotfiles'
+        personal = self.home / 'dotfiles-personal'
+        for repo, files in ((generic, [PATH_REL, ALIAS_REL, MARKER]), (personal, ['README'])):
+            for relative in files:
+                (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+                (repo / relative).write_text('# fixture\n')
+            self.git(self.home, 'init', '-q', '-b', 'main', str(repo))
+            self.git(repo, 'add', '.')
+            self.git(repo, 'commit', '-qm', 'fixture')
+            bare = self.root / f'{repo.name}-remote.git'
+            self.git(self.root, 'init', '-q', '--bare', str(bare))
+            self.git(repo, 'remote', 'add', 'origin', str(bare))
+            self.git(repo, 'push', '-q', '-u', 'origin', 'main')
+        self.write_registry('source.generic="$HOME/dotfiles"',
+                            'source.personal="$HOME/dotfiles-personal"')
+        return generic, personal
+
+    def run_shell(self, commands, tools=None):
+        """Run COMMANDS in bash from $HOME; TOOLS goes first on PATH."""
+        path = f'{BIN}:{self.env["PATH"]}' if tools is None else f'{tools}:{BIN}:{self.env["PATH"]}'
+        env = dict(self.env, PATH=path)
+        return subprocess.run(['bash', '-c', 'set -eu\ncd "$HOME"\n' + commands], env=env,
+                              cwd=self.home, stdin=subprocess.DEVNULL, text=True,
+                              capture_output=True, timeout=300)
+
+    def setup_blocks(self):
+        """The README check (the first ```sh block) and its four manual steps."""
+        blocks = [body for kind, body in self.readme_section() if kind == 'sh']
+        steps = {}
+        for name, marker in (('create', ': > "$file"'), ('inventory', 'ln "$draft"'),
+                             ('stage', 'git add --'), ('commit', 'git commit')):
+            found = [body for body in blocks[1:] if marker in body]
+            self.assertEqual(len(found), 1, f'one README step with {marker}')
+            steps[name] = found[0]
+        return blocks[0], steps
+
+    def inspect(self):
+        return self.run_shell(self.setup_blocks()[0])
+
+    def expect_stop(self, text, repo, *outside):
+        """The check stops with TEXT and changes no byte, index, ref or Git state."""
+        before = self.setup_state(repo, *outside)
+        result = self.inspect()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('Stop: ', result.stderr)
+        self.assertIn(text, result.stderr)
+        self.assertNotIn('Continue', result.stdout)
+        self.assertNotIn('Setup is complete', result.stdout)
+        self.assertEqual(self.setup_state(repo, *outside), before)
+
+    def run_steps(self, *names, tools=None):
+        steps = self.setup_blocks()[1]
+        for name in names:
+            result = self.run_shell(steps[name], tools=tools)
+            self.assertEqual(result.returncode, 0, f'{name}: {result.stdout}{result.stderr}')
+
+    def setup_state(self, repo, *outside):
+        """Entries below REPO and each OUTSIDE (symlinks as targets, directories as None),
+        the raw index, every ref and Git's operation state, read without Git locks."""
+        def tree(top):
+            entries = {}
+            for directory, subdirs, names in os.walk(top):
+                if Path(directory) == repo:
+                    subdirs[:] = [d for d in subdirs if d != '.git']
+                for name in subdirs + names:
+                    path = Path(directory) / name
+                    entries[str(path.relative_to(top))] = (
+                        os.readlink(path) if path.is_symlink()
+                        else None if path.is_dir() else path.read_bytes())
+            return entries
+        git_dir = repo / '.git'
+        index = git_dir / 'index'
+        operations = {}
+        for name in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'ORIG_HEAD',
+                     'rebase-merge', 'rebase-apply'):
+            path = git_dir / name
+            if path.is_file():
+                operations[name] = path.read_bytes()
+            elif path.is_dir():
+                operations[name] = tree(path)
+        return (tree(repo), [tree(p) for p in outside],
+                index.read_bytes() if index.is_file() else None,
+                (git_dir / 'HEAD').read_bytes(),
+                self.git(repo, 'for-each-ref', '--format=%(refname) %(objectname)'),
+                operations)
+
+    def porcelain(self, repo):
+        """Unstripped `git status --porcelain` lines, read without optional locks."""
+        return set(subprocess.run(
+            ['git', '-C', str(repo), '--no-optional-locks', 'status', '--porcelain'],
+            env=self.env, text=True, capture_output=True, check=True).stdout.splitlines())
+
+    def committed(self, repo):
+        return set(self.git(repo, 'diff-tree', '--no-commit-id', '--name-only', '-r',
+                            'HEAD').splitlines())
+
+    def expect_writers_accept(self, personal):
+        """Both README writer commands append to the personal includes without --public."""
+        for command, relative, text in (
+                ('add_to_path.sh --source personal --no-git "$HOME/tools/bin"',
+                 zz_relative('add_to_path.sh', 'personal'), '/tools/bin'),
+                ("add_function_for_cmd.sh --source personal --no-git show_root"
+                 " 'git rev-parse --show-toplevel'",
+                 zz_relative('add_function_for_cmd.sh', 'personal'), 'show_root')):
+            result = self.run_shell(command)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f'Appended to {personal / relative}:', result.stdout)
+            self.assertIn(text, (personal / relative).read_text())
+
+    SETUP_PATHS = {PATHS_ZZ, ALIAS_ZZ, INVENTORY}
+
+    def test_readme_examples_work_as_written(self):
+        """The README writer section runs as written against its documented layout."""
+        generic, personal = self.public_layout()
+        commands = []
+        for kind, body in self.readme_section():
+            if kind == 'text':
+                commands.append(f"printf '%s\\n' {shlex.quote(body.strip())}"
+                                f' >> "$XDG_CONFIG_HOME/envmaker/config"')
+            elif kind == 'sh':
+                commands.append(body)
+        self.assertGreaterEqual(len(commands), 5)
+        result = self.run_shell('\n'.join(commands))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        paths = (personal / zz_relative('add_to_path.sh', 'personal')).read_text()
+        self.assertIn('/tools/bin', paths)
+        self.assertIn('/other/bin', paths)
+        self.assertIn('show_root', (personal / zz_relative('add_function_for_cmd.sh',
+                                                            'personal')).read_text())
+        self.assertIn('/tools/bin', (generic / PATH_REL).read_text())
+        self.assertIn('show_top', (generic / ALIAS_REL).read_text())
+        # Without --public the same write to the published checkout is refused.
+        result = self.run_shell('add_to_path.sh --source generic --no-git "$HOME/third/bin"')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('is exported to the public repository', result.stderr)
+
+    def test_readme_setup_check_only_reads(self):
+        """The check has no writing command, turns optional Git locks off and leaves a
+        fresh checkout unchanged."""
+        inspection = self.setup_blocks()[0]
+        self.assertIn('export GIT_OPTIONAL_LOCKS=0', inspection)
+        for word in ('git add', 'git commit', 'git rm', 'git reset', 'git restore',
+                     'mkdir', 'ln ', 'rm ', 'mv ', 'touch', 'cat >', ': >'):
+            self.assertNotIn(word, inspection)
+        _, personal = self.public_layout()
+        before = self.setup_state(personal)
+        result = self.inspect()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Continue with the steps below.', result.stdout)
+        self.assertEqual(self.setup_state(personal), before)
+
+    def test_readme_setup_fresh_repository(self):
+        """Cases 1-2, normal route: the manual steps commit exactly the three files."""
+        _, personal = self.public_layout()
+        head = self.git(personal, 'rev-parse', 'HEAD')
+        self.run_steps('create', 'inventory', 'stage', 'commit')
+        self.assertEqual(self.git(personal, 'rev-parse', 'HEAD~1'), head)
+        self.assertEqual(self.git(personal, 'log', '-1', '--format=%s'),
+                         'Mark the personal includes as private')
+        self.assertEqual(self.committed(personal), self.SETUP_PATHS)
+        self.assertEqual(self.porcelain(personal), set())
+        rows = json.loads((personal / INVENTORY).read_text())['files']
+        self.assertEqual(sorted(row['source'] for row in rows),
+                         sorted(self.SETUP_PATHS - {INVENTORY}))
+        self.assertEqual((personal / INVENTORY).stat().st_nlink, 1)
+        result = self.inspect()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Setup is complete; nothing to change or commit.', result.stdout)
+        self.expect_writers_accept(personal)
+
+    def test_readme_setup_failed_inventory_write(self):
+        """Cases 1-2: a failed or short draft write never reaches the inventory or Git."""
+        _, personal = self.public_layout()
+        inventory = personal / INVENTORY
+        draft = personal / (INVENTORY + '.new')
+        steps = self.setup_blocks()[1]
+        self.run_steps('create')
+        inventory.parent.mkdir(parents=True)
+        tools = self.root / 'tools-short-write'
+        tools.mkdir()
+        # A cat that writes only part of its input and then exits STATUS.
+        (tools / 'cat').write_text('#!/bin/sh\nhead -c 40\nexit "$SHORT_WRITE_STATUS"\n')
+        (tools / 'cat').chmod(0o755)
+        for status in ('0', '1'):
+            with self.subTest(short_write_status=status):
+                self.env['SHORT_WRITE_STATUS'] = status
+                self.addCleanup(lambda: draft.unlink(missing_ok=True))
+                before = self.setup_state(personal)
+                result = self.run_shell(steps['inventory'], tools=tools)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(inventory.exists() or inventory.is_symlink())
+                self.assertEqual(len(draft.read_bytes()), 40)
+                # Only the draft is new; the index, HEAD and refs are unchanged.
+                after = self.setup_state(personal)
+                after[0].pop(str(draft.relative_to(personal)))
+                self.assertEqual(after, before)
+                # The draft is outside the staged paths; the check still passes.
+                result = self.inspect()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('Continue', result.stdout)
+                # A leftover draft refuses the next run until it is deleted.
+                result = self.run_shell(steps['inventory'])
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(inventory.exists())
+                self.assertEqual(len(draft.read_bytes()), 40)
+                draft.unlink()
+        if os.geteuid() != 0:
+            with self.subTest(case='unwritable docs/plans'):
+                plans = inventory.parent
+                plans.chmod(0o555)
+                self.addCleanup(plans.chmod, 0o755)
+                before = self.setup_state(personal)
+                result = self.run_shell(steps['inventory'])
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.setup_state(personal), before)
+                plans.chmod(0o755)
+        self.run_steps('inventory', 'stage', 'commit')
+        self.assertEqual(self.committed(personal), self.SETUP_PATHS)
+        self.assertFalse(draft.exists())
+        for text in ('', '{\n  "files": [\n', '[]\n', '{"files": {}}\n'):
+            with self.subTest(inventory=text):
+                inventory.write_text(text)
+                self.expect_stop('is empty or invalid; repair it and commit nothing', personal)
+        self.git(personal, 'commit', '-qam', 'broken inventory')
+        self.expect_stop('is empty or invalid; repair it and commit nothing', personal)
+
+    def test_readme_setup_refuses_deleted_targets(self):
+        """Case 3: a target deleted in the index or in the working tree stops the check."""
+        _, personal = self.public_layout()
+        self.run_steps('create', 'inventory', 'stage', 'commit')
+        for relative in sorted(self.SETUP_PATHS):
+            path = personal / relative
+            for case in ('staged', 'working tree', 'staged and recreated', 'untracked again'):
+                with self.subTest(path=relative, case=case):
+                    try:
+                        if case == 'working tree':
+                            path.unlink()
+                        elif case == 'untracked again':
+                            self.git(personal, 'rm', '-q', '--cached', '--', relative)
+                        else:
+                            self.git(personal, 'rm', '-q', '--', relative)
+                            if case == 'staged and recreated':
+                                path.parent.mkdir(parents=True, exist_ok=True)
+                                path.write_text('')
+                        self.expect_stop(f'{relative} is deleted in Git', personal)
+                    finally:
+                        self.git(personal, 'reset', '-q', '--hard', 'HEAD')
+
+    def test_readme_setup_refuses_symlinks(self):
+        """Case 4: a symlinked target or parent stops the check; the link target stays
+        untouched."""
+        _, personal = self.public_layout()
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (outside / 'sentinel').write_text('outside\n')
+        dangling = outside / 'missing'
+        for relative in ['common', 'docs', 'docs/plans', 'common/alias/.shellinclude',
+                         *sorted(self.SETUP_PATHS)]:
+            for target in (dangling, outside / 'sentinel', outside):
+                with self.subTest(path=relative, target=target.name):
+                    link = personal / relative
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    link.symlink_to(target)
+                    try:
+                        self.expect_stop(' is a symlink', personal, outside)
+                        self.assertFalse(dangling.exists())
+                    finally:
+                        link.unlink()
+
+    def test_readme_setup_ignored_paths(self):
+        """Case 5: Git's effective ignore rules decide; a negated rule re-includes."""
+        _, personal = self.public_layout()
+        ignore = personal / '.gitignore'
+        exclude = personal / '.git/info/exclude'
+        for rules, path, stopped in (
+                ('zz-*\n', ignore, zz_relative('add_to_path.sh', 'personal')),
+                ('zz-*\n!zz-personal-paths.sh\n', ignore,
+                 zz_relative('add_function_for_cmd.sh', 'personal')),
+                ('docs/\n!docs/plans/public_release_inventory.json\n', ignore, INVENTORY),
+                ('*.json\n', exclude, INVENTORY)):
+            with self.subTest(rules=rules, file=path.name):
+                original = path.read_bytes() if path.exists() else None
+                path.write_text(rules)
+                try:
+                    self.expect_stop(f'{stopped} is ignored by Git', personal)
+                finally:
+                    if original is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(original)
+        ignore.write_text('zz-*\n!zz-personal-paths.sh\n!zz-personal-aliases.sh\ndocs/*\n'
+                          '!docs/plans/\n')
+        result = self.inspect()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.run_steps('create', 'inventory', 'stage', 'commit')
+        self.assertEqual(self.committed(personal), self.SETUP_PATHS)
+        self.assertEqual(self.porcelain(personal), {'?? .gitignore'})
+        self.expect_writers_accept(personal)
+
+    def test_readme_setup_untracked_shown_whatever_status_config(self):
+        """Case 6 after steps 1-2: status.showUntrackedFiles never hides the pending files."""
+        _, personal = self.public_layout()
+        self.run_steps('create', 'inventory')
+        for setting in ('normal', 'no'):
+            with self.subTest(showUntrackedFiles=setting):
+                self.git(personal, 'config', 'status.showUntrackedFiles', setting)
+                before = self.setup_state(personal)
+                result = self.inspect()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for relative in self.SETUP_PATHS:
+                    self.assertIn(f'?? {relative}\n', result.stdout)
+                self.assertIn('Continue with the steps below.', result.stdout)
+                self.assertNotIn('Setup is complete', result.stdout)
+                self.assertEqual(self.setup_state(personal), before)
+        # Step 3 shows the same untracked files before it stages them.
+        result = self.run_shell(self.setup_blocks()[1]['stage'])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        status = result.stdout[:result.stdout.index('diff --git')]
+        for relative in self.SETUP_PATHS:
+            self.assertIn(f'?? {relative}\n', status)
+        self.run_steps('commit')
+        self.assertEqual(self.committed(personal), self.SETUP_PATHS)
+        result = self.inspect()
+        self.assertIn('Setup is complete; nothing to change or commit.', result.stdout)
+
+    def clear_unchecked(self, repo, *relatives):
+        """The README's two commands; one update-index call applies only one flag mode."""
+        self.git(repo, 'update-index', '--no-assume-unchanged', '--', *relatives)
+        self.git(repo, 'update-index', '--no-skip-worktree', '--', *relatives)
+
+    def test_readme_setup_refuses_unchecked_files(self):
+        """A target that Git does not check for changes (assume-unchanged, skip-worktree,
+        core.ignoreStat) stops the check, so a hidden edit cannot pass as complete."""
+        _, personal = self.public_layout()
+        self.git(personal, 'config', 'core.ignoreStat', 'true')
+        self.run_steps('create', 'inventory', 'stage', 'commit')
+        self.assertEqual(self.committed(personal), self.SETUP_PATHS)
+        inventory = personal / INVENTORY
+        data = json.loads(inventory.read_text())
+        data['files'].append({'source': 'other.sh', 'layer': 'personal'})
+        inventory.write_text(json.dumps(data) + '\n')
+        # core.ignoreStat marked the staged files, so Git hides the edit.
+        self.assertEqual(self.porcelain(personal), set())
+        self.expect_stop(f'{PATHS_ZZ} is marked assume-unchanged or skip-worktree', personal)
+        self.git(personal, 'config', '--unset', 'core.ignoreStat')
+        # The README's clearing commands make the hidden edit visible again.
+        self.clear_unchecked(personal, *sorted(self.SETUP_PATHS))
+        result = self.inspect()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f' M {INVENTORY}\n', result.stdout)
+        self.assertIn('Continue with the steps below.', result.stdout)
+        self.git(personal, 'checkout', '-q', '--', INVENTORY)
+        for relative in sorted(self.SETUP_PATHS):
+            for flag in ('--assume-unchanged', '--skip-worktree'):
+                with self.subTest(path=relative, flag=flag):
+                    self.git(personal, 'update-index', flag, '--', relative)
+                    try:
+                        self.expect_stop(f'{relative} is marked assume-unchanged or skip-worktree',
+                                         personal)
+                    finally:
+                        self.clear_unchecked(personal, relative)
+        result = self.inspect()
+        self.assertIn('Setup is complete; nothing to change or commit.', result.stdout)
+
+    def test_readme_setup_retry_after_refused_commit(self):
+        """Case 6: a rerun names the pending files, and the steps then commit only them."""
+        _, personal = self.public_layout()
+        bystander = personal / 'notes.md'
+        bystander.write_text('draft\n')
+        hook = personal / '.git/hooks/pre-commit'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        steps = self.setup_blocks()[1]
+        self.run_steps('create', 'inventory', 'stage')
+        head = self.git(personal, 'rev-parse', 'HEAD')
+        result = self.run_shell(steps['commit'])
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(personal, 'rev-parse', 'HEAD'), head)
+        before = self.setup_state(personal)
+        result = self.inspect()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for relative in self.SETUP_PATHS:
+            self.assertIn(f'A  {relative}\n', result.stdout)
+        self.assertIn('Continue with the steps below.', result.stdout)
+        self.assertEqual(self.setup_state(personal), before)
+        # Rerunning the inventory step on the existing file changes nothing.
+        inventory = (personal / INVENTORY).read_bytes()
+        result = self.run_shell(steps['inventory'])
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((personal / INVENTORY).read_bytes(), inventory)
+        (personal / (INVENTORY + '.new')).unlink()
+        hook.unlink()
+        self.run_steps('create', 'stage', 'commit')
+        self.assertEqual(self.git(personal, 'rev-parse', 'HEAD~1'), head)
+        self.assertEqual(self.committed(personal), self.SETUP_PATHS)
+        self.assertEqual(self.porcelain(personal), {'?? notes.md'})
+        self.assertEqual(bystander.read_text(), 'draft\n')
+        self.expect_writers_accept(personal)
+
+    def test_readme_setup_refuses_git_operations(self):
+        """Case 7: a merge, cherry-pick, revert or rebase in progress stops the check."""
+        _, personal = self.public_layout()
+        readme = personal / 'README'
+        env = dict(self.env, GIT_EDITOR='true')
+        self.git(personal, 'switch', '-q', '-c', 'side')
+        readme.write_text('side\n')
+        self.git(personal, 'commit', '-qam', 'side')
+        self.git(personal, 'switch', '-q', 'main')
+        for text in ('main\n', 'main 2\n'):
+            readme.write_text(text)
+            self.git(personal, 'commit', '-qam', text.strip())
+        for start, state in ((['merge', 'side'], 'MERGE_HEAD'),
+                             (['cherry-pick', 'side'], 'CHERRY_PICK_HEAD'),
+                             (['revert', 'HEAD~1'], 'REVERT_HEAD'),
+                             (['rebase', 'side'], 'rebase-merge')):
+            with self.subTest(operation=start[0]):
+                result = subprocess.run(['git', '-C', str(personal), *start], env=env,
+                                        text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(Path(self.git(personal, 'rev-parse', '--path-format=absolute',
+                                              '--git-path', state)).exists())
+                self.expect_stop(f'finish or abort the merge, rebase or cherry-pick ({state})',
+                                 personal)
+                subprocess.run(['git', '-C', str(personal), start[0], '--abort'], env=env,
+                               check=True, capture_output=True)
+                self.assertEqual(self.git(personal, 'symbolic-ref', 'HEAD'), 'refs/heads/main')
+
+    def test_readme_setup_wrong_checkout(self):
+        """The check stops outside the top level of the personal checkout and in the
+        published one."""
+        generic, personal = self.public_layout()
+        self.env['GIT_CEILING_DIRECTORIES'] = str(self.root)
+        real = self.root / 'personal-real'
+        personal.rename(real)
+        plain = self.root / 'plain-dir'
+        plain.mkdir()
+        for target, text in ((generic, 'this is the published checkout'),
+                             (generic / 'common', 'the checkout starts at'),
+                             (plain, 'not a Git checkout')):
+            with self.subTest(target=target.name):
+                personal.symlink_to(target)
+                try:
+                    before = self.setup_state(generic), self.setup_state(real)
+                    result = self.inspect()
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(text, result.stderr)
+                    self.assertNotIn('Continue', result.stdout)
+                    self.assertEqual((self.setup_state(generic), self.setup_state(real)),
+                                     before)
+                finally:
+                    personal.unlink()
+        result = self.inspect()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('no ~/dotfiles-personal', result.stderr)
+
+    def test_readme_setup_keeps_existing_work(self):
+        """Case 8: an existing inventory keeps its rows, only missing rows are added by
+        hand, and the commit takes only the setup files."""
+        _, personal = self.public_layout()
+        settings = personal / 'common/personal/.shellinclude/zz-personal-settings.sh'
+        aliases = personal / zz_relative('add_function_for_cmd.sh', 'personal')
+        inventory = personal / INVENTORY
+        rule = personal / 'rules/tool'
+        existing_row = {'source': str(settings.relative_to(personal)), 'layer': 'personal'}
+        for path, text in ((settings, 'export A=1\n'), (aliases, 'alias ll="ls -l"\n'),
+                           (rule, '#!/bin/sh\nexit 0\n'),
+                           (inventory, json.dumps({'files': [existing_row]}) + '\n')):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.git(personal, 'add', '.')
+        self.git(personal, 'commit', '-qm', 'existing work')
+        head = self.git(personal, 'rev-parse', 'HEAD')
+        # Unfinished work: an edit, an untracked draft and a staged change.
+        with settings.open('a') as handle:
+            handle.write('export DRAFT=wip\n')
+        (personal / 'docs/notes.md').write_text('draft\n')
+        rule.write_text('#!/bin/sh\nexit 1\n')
+        self.git(personal, 'add', 'rules/tool')
+        aliases_before = aliases.read_bytes()
+        rows = {relative: {'source': relative, 'layer': 'personal'}
+                for relative in sorted(self.SETUP_PATHS - {INVENTORY})}
+        for extra, text in (([rows[ALIAS_ZZ], rows[ALIAS_ZZ]], 'has conflicting rows for'),
+                            ([dict(rows[ALIAS_ZZ], layer='generic')], 'has conflicting rows for'),
+                            ([dict(rows[ALIAS_ZZ], layer='personal'),
+                              dict(rows[ALIAS_ZZ], layer='excluded')], 'has conflicting rows for')):
+            with self.subTest(rows=extra):
+                inventory.write_text(json.dumps({'files': [existing_row, *extra]}) + '\n')
+                self.expect_stop(f'{text} {ALIAS_ZZ}', personal)
+        inventory.write_text(json.dumps({'files': [existing_row]}) + '\n')
+        result = self.inspect()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for relative in rows:
+            self.assertIn(f'{relative}: []\n', result.stdout)
+        self.assertIn('Continue with the steps below.', result.stdout)
+        # Step 2 by hand: add only the missing rows and keep the existing one.
+        data = json.loads(inventory.read_text())
+        data['files'].extend(rows.values())
+        inventory.write_text(json.dumps(data, indent=2) + '\n')
+        result = self.inspect()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for relative in rows:
+            self.assertIn(f'{relative}: ["personal"]\n', result.stdout)
+        self.run_steps('create', 'stage', 'commit')
+        self.assertEqual(self.git(personal, 'rev-parse', 'HEAD~1'), head)
+        self.assertEqual(self.committed(personal), {PATHS_ZZ, INVENTORY})
+        self.assertEqual(json.loads(self.git(personal, 'show', f'HEAD:{INVENTORY}'))['files'],
+                         [existing_row, *rows.values()])
+        self.assertEqual(aliases.read_bytes(), aliases_before)
+        self.assertEqual(self.porcelain(personal),
+                         {'M  rules/tool',
+                          ' M common/personal/.shellinclude/zz-personal-settings.sh',
+                          '?? docs/notes.md'})
+        self.assertIn('DRAFT', settings.read_text())
+        self.assertEqual(self.git(personal, 'show', ':rules/tool'), '#!/bin/sh\nexit 1')
+        # The other edits are still pending, but the setup itself is complete.
+        before = self.setup_state(personal)
+        result = self.inspect()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Setup is complete; nothing to change or commit.', result.stdout)
+        self.assertEqual(self.setup_state(personal), before)
+        self.expect_writers_accept(personal)
+
+    def test_readme_migration_from_path_additions(self):
+        """A personal path_additions.sh moves into the kept zz-personal-paths.sh."""
+        text = self.readme_text()
+        start = text.index('### Helper scripts that write configuration')
+        section = text[start:re.compile(r'\n#{1,3} ').search(text, start + 1).start()]
+        prose = ''.join(section.split('\n```')[0::2])
+        advice = [p for p in (' '.join(p.split()) for p in prose.split('\n\n'))
+                  if 'keep that file' in p]
+        self.assertEqual(len(advice), 1, advice)
+        self.assertIn('path_additions.sh', advice[0])
+        self.assertNotRegex(advice[0].lower(), r'\b(delete|remove|rm)\b')
+        _, personal = self.public_layout()
+        legacy = personal / PATH_REL
+        zz_paths = personal / zz_relative('add_to_path.sh', 'personal')
+        entry = 'path=("$HOME/legacy/bin" $path)'
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text(f'# personal PATH entries\n{entry}\n')
+        self.git(personal, 'add', '.')
+        self.git(personal, 'commit', '-qm', 'legacy PATH entries')
+        self.run_steps('create', 'inventory', 'stage', 'commit')
+        # The documented migration: keep zz-personal-paths.sh, move the entries.
+        self.assertEqual(zz_paths.read_text(), '')
+        zz_paths.write_text(f'{entry}\n')
+        legacy.write_text('# personal PATH entries\n')
+        self.git(personal, 'commit', '-qam', 'move PATH entries')
+        with self.registry.open('a') as registry:
+            registry.write('writer.default_source=personal\n')
+        for label, options in (('default', ''), ('source', '--source personal ')):
+            with self.subTest(case=label):
+                result = self.run_shell(f'add_to_path.sh {options}--no-git "$HOME/{label}/bin"')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f'Appended to {zz_paths}:', result.stdout)
+                self.assertIn(f'/{label}/bin', zz_paths.read_text())
+                self.assertTrue(zz_paths.read_text().startswith(f'{entry}\n'))
+                self.assertEqual(legacy.read_text(), '# personal PATH entries\n')
+
+    def test_usage_examples_work_as_written(self):
+        """The --help examples run as written once the personal includes are private."""
+        self.public_layout()
+        self.run_steps('create', 'inventory', 'stage', 'commit')
+        with self.registry.open('a') as registry:
+            registry.write('writer.default_source=personal\n')
+        (self.home / 'private').mkdir()
+        (self.home / 'private/paths.sh').write_text('# private paths\n')
+        for script in SCRIPTS:
+            help_text = self.call(script, '--help', public=False).stdout
+            examples = help_text[help_text.index('Examples'):].splitlines()[1:]
+            examples = [line.split('#')[0].strip() for line in examples if line.strip()]
+            self.assertGreaterEqual(len(examples), 3)
+            for example in examples:
+                with self.subTest(script=script, example=example):
+                    self.assertTrue(example.startswith(script + ' '))
+                    result = self.run_shell(example)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == '__main__':
