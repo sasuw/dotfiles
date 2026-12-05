@@ -43,8 +43,11 @@ personal copy wins as a whole. See
 Git uses one shared `~/.gitconfig` from this repository. It loads optional
 `~/.gitconfig-private`, `~/.gitconfig-company` and `~/.gitconfig-projects`
 files, so higher layers can add settings without replacing the shared file.
-The shared file sets `user.useConfigOnly`; put author identities in the
-appropriate private include. Git refuses commits where no identity applies.
+The shared file sets `user.useConfigOnly`. Put author identities in the
+appropriate private include. For etckeeper, the exact `/etc/.git` route loads
+`~/.gitconfig-etckeeper` so Git can infer the committer name when etckeeper
+supplies the email. Other repositories, including repositories nested under
+`/etc`, still require an explicit identity.
 
 ## Install
 

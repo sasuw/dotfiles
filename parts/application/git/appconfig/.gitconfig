@@ -9,6 +9,8 @@
 	tool = meld
 [user]
 	useConfigOnly = true
+[includeIf "gitdir:/etc/.git"]
+	path = ~/.gitconfig-etckeeper
 [init]
 	defaultBranch = main
 [pull]

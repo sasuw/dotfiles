@@ -1,0 +1,4 @@
+# etckeeper supplies the committer email. Let Git infer the committer name
+# from the committing account for the repository at /etc/.git.
+[user]
+	useConfigOnly = false

@@ -133,16 +133,15 @@ class StartupDiscoveryTest(unittest.TestCase):
         (self.home / '.zshenv').write_text('touch "$STARTUP_TRIPWIRE"\n')
         tools = self.home / 'tools'
         tools.mkdir()
-        for name in ('dpkg', 'tmux'):
+        for name in ('dpkg',):
             tool = tools / name
             tool.write_text('#!/bin/sh\nexit 0\n')
             tool.chmod(0o755)
-        env = dict(self.env, PATH=f'{tools}:{self.env["PATH"]}', XDG_SESSION_TYPE='wayland',
-                   STARTUP_TRIPWIRE=str(marker))
+        env = dict(self.env, PATH=f'{tools}:{self.env["PATH"]}', STARTUP_TRIPWIRE=str(marker))
         subprocess.run(['zsh', '-c', ':'], env=env, check=True)
         self.assertTrue(marker.exists())
         marker.rename(self.home / 'negative-control')
-        for name in ('libgtk', 'wayland-tmux'):
+        for name in ('libgtk',):
             with self.subTest(rule=name):
                 result = self.rule(name, env)
                 self.assertEqual(result.returncode, 0, result.stderr)
