@@ -50,24 +50,41 @@ if [[ -s "$NVM_DIR/nvm.sh" ]]; then
       done
     }
 
+    # NVM uses status 3 with N/A when no installed version matches.
+    function _nvm_version_or_na() {
+      local version version_rc=0
+      version="$(nvm version "$@")" || version_rc=$?
+      if (( version_rc != 0 )) && [[ "$version_rc:$version" != '3:N/A' ]]; then
+        return "$version_rc"
+      fi
+      print -r -- "$version"
+    }
+
     function load-nvmrc() {
-      local REPLY
+      local REPLY current_version default_version
       if _nvmrc_find "$PWD"; then
         local nvmrc_path="$REPLY"
         # Load nvm here; inside $(...) the stub would load it per subshell.
         (( ${+functions[_nvm_lazy_load]} )) && { _nvm_lazy_load || return; }
-        local nvmrc_node_version
-        nvmrc_node_version="$(nvm version "$(< "$nvmrc_path")")"
+        local nvmrc_node_version nvmrc_request
+        nvmrc_request="$(< "$nvmrc_path")" || return
+        nvmrc_node_version="$(_nvm_version_or_na "$nvmrc_request")" || return
 
         if [[ "$nvmrc_node_version" == 'N/A' ]]; then
           echo "nvm: no installed version matches $(< "$nvmrc_path") (run 'nvm install' to add it)"
-        elif [[ "$nvmrc_node_version" != "$(nvm version)" ]]; then
-          nvm use --silent
+        else
+          current_version="$(_nvm_version_or_na)" || return
+          if [[ "$nvmrc_node_version" != "$current_version" ]]; then
+            nvm use --silent
+          fi
         fi
       # Only a loaded nvm can have switched away from the default.
-      elif (( ${+functions[nvm_find_nvmrc]} )) && _nvmrc_find "${OLDPWD:-}" &&
-        [[ "$(nvm version)" != "$(nvm version default)" ]]; then
-        nvm use --silent default
+      elif (( ${+functions[nvm_find_nvmrc]} )) && _nvmrc_find "${OLDPWD:-}"; then
+        current_version="$(_nvm_version_or_na)" || return
+        default_version="$(_nvm_version_or_na default)" || return
+        if [[ "$current_version" != "$default_version" ]]; then
+          nvm use --silent default
+        fi
       fi
     }
     add-zsh-hook chpwd load-nvmrc
@@ -78,7 +95,8 @@ fi
 nvm_which(){
   local which_arg="$1"
   nvm --version > /dev/null #ensure nvm is loaded
-  local execpath=$HOME/.nvm/versions/node/$(nvm current)/bin/"$which_arg"
+  local execpath
+  execpath=$HOME/.nvm/versions/node/$(nvm current)/bin/"$which_arg" || return
   if [[ -f $execpath || -L $execpath ]]
   then
     echo "$execpath"

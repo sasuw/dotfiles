@@ -92,12 +92,14 @@ function execute_in_subdirs(){
 function kill_application_at_port(){
     local port=$1
     local port_output_file="/tmp/ss-output-port$port.txt"
-    sudo ss -lptn "sport = :${port}" | cut -d '=' -f2 | tail -n1 | cut -d ',' -f1 > "${port_output_file}"
-    if [[ $(sudo ss -lptn "sport = :${port}" | wc -l ) -eq 1 ]]
+    local sockets
+    sockets="$(sudo ss -lptn "sport = :${port}")" || return
+    if [[ "$sockets" != *$'\n'* ]]
     then
         echo "There is no application running on port $port"
         return 0
     fi
+    printf '%s\n' "$sockets" | cut -d '=' -f2 | tail -n1 | cut -d ',' -f1 > "${port_output_file}"
     cat "${port_output_file}" | xargs kill -9
     echo "Killed process running on port $port"
 }

@@ -21,8 +21,9 @@ function map_ostype() {
   esac
 }
 
-export OS_CATEGORY="$(map_ostype)"
-export PC_NAME="$(hostname)"
+OS_CATEGORY="$(map_ostype)" || return
+PC_NAME="$(hostname)" || return
+export OS_CATEGORY PC_NAME
 
 fmt_bold() {
   print -nr -- "$(tput bold)"

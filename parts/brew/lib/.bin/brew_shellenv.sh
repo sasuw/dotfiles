@@ -24,7 +24,8 @@ if [ -z "${HOMEBREW_SHELLENV_APPLIED-}" ]; then
   fi
 
   if [ -n "$dotfiles_brew_bin" ] && [ -x "$dotfiles_brew_bin" ]; then
-    if [ -n "${ZSH_VERSION-}" ] && [ "$(id -u)" -eq 0 ] &&
+    if [ -n "${ZSH_VERSION-}" ] && dotfiles_brew_uid=$(id -u) &&
+       [ "$dotfiles_brew_uid" -eq 0 ] &&
        [ "$dotfiles_brew_bin" = /home/linuxbrew/.linuxbrew/bin/brew ]; then
       export HOMEBREW_PREFIX=/home/linuxbrew/.linuxbrew
       export HOMEBREW_CELLAR=/home/linuxbrew/.linuxbrew/Cellar
@@ -39,7 +40,7 @@ if [ -z "${HOMEBREW_SHELLENV_APPLIED-}" ]; then
         dotfiles_brew_shell="sh"
       fi
       dotfiles_brew_env=$("$dotfiles_brew_bin" shellenv "$dotfiles_brew_shell") || {
-        unset dotfiles_brew_bin dotfiles_brew_candidate dotfiles_brew_shell dotfiles_brew_env
+        unset dotfiles_brew_bin dotfiles_brew_candidate dotfiles_brew_shell dotfiles_brew_env dotfiles_brew_uid
         return 1
       }
       eval "$dotfiles_brew_env" || return 1
@@ -47,5 +48,5 @@ if [ -z "${HOMEBREW_SHELLENV_APPLIED-}" ]; then
     export HOMEBREW_SHELLENV_APPLIED=1
   fi
 
-  unset dotfiles_brew_bin dotfiles_brew_candidate dotfiles_brew_shell dotfiles_brew_env
+  unset dotfiles_brew_bin dotfiles_brew_candidate dotfiles_brew_shell dotfiles_brew_env dotfiles_brew_uid
 fi

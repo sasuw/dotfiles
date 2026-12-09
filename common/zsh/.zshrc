@@ -402,7 +402,9 @@ export PATH="$PATH:$HOME/perl5/bin"
 
 
 subdir_exec(){
-    if [[ -n $(find . -mindepth 1 -maxdepth 1 -type d -not -name '.*' -print -quit) ]]; then
+    local first_subdir
+    first_subdir="$(find . -mindepth 1 -maxdepth 1 -type d -not -name '.*' -print -quit)" || return
+    if [[ -n "$first_subdir" ]]; then
         local cmd=$1
         for subdir in */
         do
@@ -438,7 +440,8 @@ function grep2x_java_no_tests(){
 find_functions_with_keyword() {
   local keyword=$1
   local dir=${2:-.}  # Default to current directory
-  local abs_dir=$(realpath "$dir")
+  local abs_dir
+  abs_dir="$(realpath "$dir")" || return
 
   find "$abs_dir" -type f \( -name '*.zsh' -o -name '*.sh' \) | while read -r file; do
     awk -v kw="$keyword" -v file="$file" -v base="$abs_dir/" '
@@ -681,7 +684,9 @@ catpipe() {
 export_and_call_function(){
   local funcname=${1:u}
   local cmd=${1}
-  export ${(P)funcname}=$(functions catpipe)
+  local function_body
+  function_body="$(functions catpipe)" || return
+  export "${(P)funcname}=$function_body"
   local evalstr='eval $'"${funcname}"' && '"${1} ${@}"
   echo $evalstr
   shift

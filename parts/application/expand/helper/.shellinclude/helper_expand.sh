@@ -81,7 +81,8 @@ function expand_tabs_to_2_spaces_recursively() {
   print -- "Backup created at: ${backup_root}"
 
   #this could be more sophisticated but it's ok I think
-  local current_user=$(whoami)
+  local current_user
+  current_user="$(whoami)" || return
   local not_current_user='!'"${current_user}"
   fd -0 --owner "${current_user}"      "${search_pattern}" "${target_dir}" -tf | xargs -0 -I{} sh -c 'expand -t 2 "$1" | sponge "$1"' sh {}
   fd -0 --owner "${not_current_user}"	 "${search_pattern}" "${target_dir}" -tf | xargs -0 -I{} sh -c 'expand -t 2 "$1" | sudo sponge "$1"' sh {}

@@ -119,12 +119,15 @@ prompt_command() {
 
 # Git branch function: shortened to show just branch with dirty marker
 git_branch() {
-  local branch dirty
+  local branch dirty untracked
   if git rev-parse --is-inside-work-tree &>/dev/null; then
     branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || git describe --tags --exact-match 2>/dev/null)
     if [[ -n "$branch" ]]; then
-      if ! git diff --quiet --ignore-submodules --cached || ! git diff --quiet --ignore-submodules || [[ -n $(git ls-files --others --exclude-standard) ]]; then
+      if ! git diff --quiet --ignore-submodules --cached || ! git diff --quiet --ignore-submodules; then
         dirty="*"
+      else
+        untracked="$(git ls-files --others --exclude-standard)" || return
+        [[ -z "$untracked" ]] || dirty="*"
       fi
       [[ ${#branch} -gt 15 ]] && branch="${branch:0:15}…"
       echo -n "${branch}${dirty}"
@@ -155,7 +158,9 @@ xon() { filetype=$1; xdg-open "$(lsNewestFileOfFileType "$filetype")"; }
 xof() { xdg-open "$(lsNewestFile)"; }
 
 subdir_exec() {
-  if [[ -n $(find . -mindepth 1 -maxdepth 1 -type d -not -name '.*' -print -quit) ]]; then
+  local first_subdir
+  first_subdir="$(find . -mindepth 1 -maxdepth 1 -type d -not -name '.*' -print -quit)" || return
+  if [[ -n "$first_subdir" ]]; then
     local cmd=$1
     for subdir in */
     do

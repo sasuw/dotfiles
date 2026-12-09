@@ -64,13 +64,15 @@ else
 fi
 
 find_profile_uuid() {
-  local line uuid name
-  for line in ${(f)"$(dconf list "$base_key/" 2>/dev/null)"}; do
+  local line uuid name normalized_name profiles
+  profiles="$(dconf list "$base_key/")" || return 2
+  for line in ${(f)profiles}; do
     [[ "$line" == :*/ ]] || continue
     uuid="${${line#:}%/}"
     name="$(dconf read "$base_key/:$uuid/visible-name" 2>/dev/null)"
     name="${name//\'/}"
-    if [[ "$(normalize "$name")" == "$wanted" ]]; then
+    normalized_name="$(normalize "$name")" || return 2
+    if [[ "$normalized_name" == "$wanted" ]]; then
       print -r -- "$uuid"
       return 0
     fi
@@ -80,12 +82,17 @@ find_profile_uuid() {
 
 # The upstream color scripts fall back to gconf when no dconf profile list
 # exists yet (fresh GNOME Terminal). Require one existing profile instead.
-if [[ -z "$(dconf list "$base_key/" 2>/dev/null)" ]]; then
+profiles="$(dconf list "$base_key/")" || exit
+if [[ -z "$profiles" ]]; then
   echo "${script_name}: no GNOME Terminal profiles in dconf yet; open Preferences once, then re-run theme switch" >&2
   exit 0
 fi
 
-uuid="$(find_profile_uuid)" || uuid=""
+uuid="$(find_profile_uuid)" || {
+  lookup_rc=$?
+  (( lookup_rc == 1 )) || exit "$lookup_rc"
+  uuid=""
+}
 
 if [[ -z "$uuid" ]]; then
   if [[ ! -f "$color_script" ]]; then

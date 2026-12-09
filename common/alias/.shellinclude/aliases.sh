@@ -68,7 +68,8 @@ alias mx='chmod u+x'
 
 
 function stat_printuniq(){
-	local findResultWcL=$(find "$1" | wc -l)
+	local findResultWcL
+	findResultWcL="$(set -o pipefail; find "$1" | wc -l)" || return
 	echo "Found $findResultWcL files. This may take a while."
 	find "$1" -print0 | xargs -0 -I{} stat "{}" | grep -e Gid | tr -s ' ' | sort | uniq
 }

@@ -1,7 +1,8 @@
 #findFileAndSublime
 ffas() {
     # Use fdfind to search for files and count the number of lines/files found
-    local files_found=$(fdfind "$1" | wc -l)
+    local files_found
+    files_found="$(set -o pipefail; fdfind "$1" | wc -l)" || return
     
     # Check if the number of found files is greater than 10
     if [ "$files_found" -gt 10 ]; then
@@ -20,7 +21,8 @@ ffas() {
 
 ffas.() {
     # Use fdfind to search for files and count the number of lines/files found
-    local files_found=$(fdfind "$1" | wc -l)
+    local files_found
+    files_found="$(set -o pipefail; fdfind "$1" | wc -l)" || return
     
     # Check if the number of found files is greater than 10
     if [ "$files_found" -gt 10 ]; then

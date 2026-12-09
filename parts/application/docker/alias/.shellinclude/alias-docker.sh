@@ -16,7 +16,9 @@ function docker-compose(){
 
 docker_list_running_container_networks(){
 	docker ps --format '{{.Names}} {{.Networks}}' | column -t -N Container,Network | awk 'NR==1{print; next} {print | "sort"}'
-	if [ $(sudo_is_user_allowed) -eq 0 ]
+	local sudo_allowed
+	sudo_allowed="$(sudo_is_user_allowed)" || return
+	if [ "$sudo_allowed" -eq 0 ]
 	then
 		sudo docker ps --format '{{.Names}} {{.Networks}}' | column -t -N Container,Network | awk 'NR==1{print; next} {print | "sort"}'
 	fi

@@ -29,22 +29,28 @@ openssl_extract_private_key_from_keystore(){
 
 openssl_get_ecdsa_public_key_from_private_key_pem_file(){
   local infile="${1}"
-  local tmp_dir="$(mktemp -d)"
-  local private_key_filename=$(basename "${infile}")
-  local private_key_filename_no_suffix=$(echo ${private_key_filename} | rev | cut -d '.' -f2- | rev)
-  local public_key_filename_no_suffix=$(echo ${private_key_filename_no_suffix} | sed -E 's|private|public|g')
+  local private_key_filename
+  private_key_filename="$(basename "${infile}")" || return
+  local private_key_filename_no_suffix
+  private_key_filename_no_suffix="$(set -o pipefail; echo ${private_key_filename} | rev | cut -d '.' -f2- | rev)" || return
+  local public_key_filename_no_suffix
+  public_key_filename_no_suffix="$(set -o pipefail; echo ${private_key_filename_no_suffix} | sed -E 's|private|public|g')" || return
   local key_public_ecdsa_filename="${public_key_filename_no_suffix}-ecdsa-sha2-nistp256.pem"
+  local tmp_dir
+  tmp_dir="$(mktemp -d)" || return
   local key_public_ecdsa_filepath="${tmp_dir}/${key_public_ecdsa_filename}"
   ssh-keygen -y -f "${infile}" > "${key_public_ecdsa_filepath}"
   echo "Created public key file ${key_public_ecdsa_filepath}"
   echo "Public key:"
-  local ecdsa_public_key=$(cat $key_public_ecdsa_filepath)
+  local ecdsa_public_key
+  ecdsa_public_key="$(cat $key_public_ecdsa_filepath)" || return
   echo -e "\t${ecdsa_public_key}"
 }
 
 openssl_get_ecdsa_public_key_from_keystore(){
   local keystore_file="${1}"
-  local private_key_file=$(openssl_extract_private_key_from_keystore ${keystore_file})
+  local private_key_file
+  private_key_file="$(openssl_extract_private_key_from_keystore ${keystore_file})" || return
   echo "$(openssl_get_ecdsa_public_key_from_private_key_pem_file ${private_key_file})"
 }
 

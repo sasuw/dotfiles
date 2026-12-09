@@ -1,7 +1,8 @@
 #!/usr/bin/env zsh
 
 timestamp_print(){
-  local timestamp=$(date +%y%m%d_%H%M%S)
+  local timestamp
+  timestamp="$(date +%y%m%d_%H%M%S)" || return
   echo $timestamp
 }
 alias tsp=timestamp_print

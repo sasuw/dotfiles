@@ -15,7 +15,8 @@ keytool_print_pkcs12_info(){
 	  return 1
 	fi
 	local passphrase="${1}"
-	local keystore_filepath=$(realpath "${2}")
+	local keystore_filepath
+	keystore_filepath="$(realpath "${2}")" || return
 	keytool -list -v -keystore "${keystore_filepath}" -storetype PKCS12 -storepass "${passphrase}"
 }
 

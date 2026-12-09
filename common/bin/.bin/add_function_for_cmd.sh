@@ -285,9 +285,12 @@ main() {
   fi
 
   # Keep one blank line between entries, also when the file lacks a final LF.
-  local prefix=$'\n'
-  [[ ! -s "$file" || -z "$(tail -c 1 -- "$file")" ]] || prefix=$'\n\n'
-  [[ -s "$file" ]] || prefix=''
+  local prefix='' last_byte
+  if [[ -s "$file" ]]; then
+    last_byte="$(tail -c 1 -- "$file")" || die "could not read the last byte of $file"
+    prefix=$'\n'
+    [[ -z "$last_byte" ]] || prefix=$'\n\n'
+  fi
 
   if ! { cat -- "$file"; print -rn -- "$prefix$block"$'\n'; } | zsh -n 2>/dev/null; then
     die "the result would not pass zsh -n; check the quoting of COMMAND:"$'\n'"$block"

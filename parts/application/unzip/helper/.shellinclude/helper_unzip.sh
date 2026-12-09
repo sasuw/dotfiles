@@ -7,8 +7,10 @@
 #of file.zip there, decrypting with password "password".
 function unzip_file_to_dir_with_filename_minus_zip(){
 	local zip_file_path_arg=$1
-	local zip_file_path="$(realpath ${zip_file_path_arg})"
-	local zip_file_name_stripped=$(basename "${zip_file_path_arg}" | rev | cut -d '.' -f2- | rev)
+	local zip_file_path
+	zip_file_path="$(realpath ${zip_file_path_arg})" || return
+	local zip_file_name_stripped
+	zip_file_name_stripped="$(set -o pipefail; basename "${zip_file_path_arg}" | rev | cut -d '.' -f2- | rev)" || return
 
 	local unzip_dir
 	if [[ -n $2 ]]

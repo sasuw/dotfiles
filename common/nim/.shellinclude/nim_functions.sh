@@ -23,7 +23,8 @@ function get_nimble_version() {
     fi
 
     local nimble_file=${nimble_files[1]}
-    local nimble_version=$(awk -F'"' '/version/{split($2, a, /\./); printf "%s \"%d.%d.%d\"\n", $1, a[1], a[2], a[3]}' "${nimble_file}" | rev | cut -d' ' -f1 | rev | cut -d'"' -f2)
+    local nimble_version
+    nimble_version="$(set -o pipefail; awk -F'"' '/version/{split($2, a, /\./); printf "%s \"%d.%d.%d\"\n", $1, a[1], a[2], a[3]}' "${nimble_file}" | rev | cut -d' ' -f1 | rev | cut -d'"' -f2)" || return
     echo $nimble_version
 }
 
@@ -40,7 +41,8 @@ function get_nimble_description() {
         return 1
     fi
 
-    local description=$(awk -F'"' '/description/{print $2}' "$nimble_file")
+    local description
+    description="$(awk -F'"' '/description/{print $2}' "$nimble_file")" || return
 
     if [[ -z $description ]]; then
         echo "Error: No description field found in the file '$nimble_file'."
