@@ -1,0 +1,4 @@
+Directories found for this system (source-qualified):
+
+    generic:@ROOT@/home/dotfiles/common
+    personal:@ROOT@/home/dotfiles-personal/common

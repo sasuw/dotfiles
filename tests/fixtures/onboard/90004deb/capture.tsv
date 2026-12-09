@@ -1,0 +1,35 @@
+name	status	command
+ls.initial	0	envmaker.sh --source generic=@ROOT@/home/dotfiles ls
+plan.first	0	envmaker.sh --source generic=@ROOT@/home/dotfiles plan
+dry_run.first	0	envmaker.sh --source generic=@ROOT@/home/dotfiles --dry-run execstow restow
+apply.first	0	envmaker.sh --source generic=@ROOT@/home/dotfiles execstow restow
+ls.first	0	envmaker.sh --source generic=@ROOT@/home/dotfiles ls
+apply.noop	0	envmaker.sh --source generic=@ROOT@/home/dotfiles execstow restow
+plan.added	0	envmaker.sh --source generic=@ROOT@/home/dotfiles plan
+apply.added	0	envmaker.sh --source generic=@ROOT@/home/dotfiles execstow restow
+ls.added	0	envmaker.sh --source generic=@ROOT@/home/dotfiles ls
+plan.moved	0	envmaker.sh --source generic=@ROOT@/home/dotfiles plan
+apply.moved	0	envmaker.sh --source generic=@ROOT@/home/dotfiles execstow restow
+ls.moved	0	envmaker.sh --source generic=@ROOT@/home/dotfiles ls
+plan.unowned	0	envmaker.sh --source generic=@ROOT@/home/dotfiles plan
+ls.unowned	0	envmaker.sh --source generic=@ROOT@/home/dotfiles ls
+dry_run.unowned	2	envmaker.sh --source generic=@ROOT@/home/dotfiles --dry-run execstow restow
+apply.unowned	2	envmaker.sh --source generic=@ROOT@/home/dotfiles execstow restow
+apply.restored	0	envmaker.sh --source generic=@ROOT@/home/dotfiles execstow restow
+reject.dry_run	2	envmaker.sh --source generic=@ROOT@/home2/dotfiles --dry-run execstow restow
+reject.apply	2	envmaker.sh --source generic=@ROOT@/home2/dotfiles execstow restow
+driver.pending	2	overlay_state_driver.pl apply before-stow
+ls.pending	0	envmaker.sh ls
+plan.pending	0	envmaker.sh plan
+dry_run.pending	2	envmaker.sh --dry-run execstow restow
+apply.pending	2	envmaker.sh execstow restow
+recover.pending	0	envmaker.sh recover inspect
+init	0	envmaker.sh init @ROOT@/home/dotfiles-personal
+listdirs.ok	0	envmaker.sh listdirs
+plan.stack	0	envmaker.sh plan
+apply.stack	0	envmaker.sh execstow restow
+ls.stack	0	envmaker.sh ls
+listdirs.duplicate	1	envmaker.sh listdirs
+listdirs.missing	1	envmaker.sh listdirs
+probe.ok	0	stow_probe.pl /opt/stow-2.4.1/bin/stow 2.4.1
+probe.mismatch	255	stow_probe.pl /opt/stow-2.4.1/bin/stow 9.9.9

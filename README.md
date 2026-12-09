@@ -58,9 +58,9 @@ supplies the email. Other repositories, including repositories nested under
 - Standard Unix tools, including `find`, `readlink` and `xargs`. Some helper
   functions also use `realpath` and `sort`. The configuration writers need
   `jq` to read an export inventory.
-- GNU Stow 2.4.1 installed at exactly `/opt/stow-2.4.1/bin/stow`, together
-  with its matching Perl modules. A `stow` found elsewhere on `PATH` is not
-  used.
+- GNU Stow 2.4.1 at exactly `/opt/stow-2.4.1/bin/stow`, together with its
+  matching Perl modules. Stage 2 installs it. A `stow` found elsewhere on
+  `PATH` is not used.
 - For the checks only: Python 3 and Gitleaks 8.16.0.
 
 Linux is tested. macOS and FreeBSD have not been verified yet and may need GNU
@@ -77,84 +77,90 @@ applications.
 
 ```mermaid
 flowchart LR
-    clone["1. Clone dotfiles<br/>and envmaker"] --> stow["2. Install and check<br/>GNU Stow 2.4.1"]
-    stow --> preview["3. Preview<br/>plan and --dry-run"]
-    preview --> apply["4. Apply<br/>execstow restow"]
-    apply --> shell["5. Start a new shell"]
+    clone["Clone<br/>dotfiles"] --> run["Run<br/>onboard.sh"]
+    run --> s1["1 Check tools<br/>get envmaker"]
+    s1 --> s2["2 Install<br/>GNU Stow"]
+    s2 --> s4["3+4 Preview<br/>and apply"]
+    s4 --> s5["5 Personal repository<br/>optional"]
+    s5 --> shell["New shell"]
 ```
 
-1. Clone this repository and envmaker:
+1. Clone this repository:
 
    ```bash
    git clone https://github.com/sasuw/dotfiles "$HOME/dotfiles"
-   git clone https://github.com/sasuw/envmaker "$HOME/envmaker"
-   export DOTFILE_DIR="$HOME/dotfiles"
    ```
 
-   `DOTFILE_DIR` names this generic checkout. Its default is `$HOME/dotfiles`.
-
-2. Install GNU Stow 2.4.1 under `/opt` as described in envmaker's
-   [Stow prerequisite guide](https://github.com/sasuw/envmaker/blob/90004deb4b9c328163bdcb2f0f6ceb25b4111d13/docs/prerequisites.md).
-   In short: download and verify `stow-2.4.1.tar.gz` from GNU, then in the
-   extracted source run:
+2. Run the setup. It skips finished stages, so run it again after a problem:
 
    ```bash
-   ./configure --prefix=/opt/stow-2.4.1
-   make
-   sudo make install
+   "$HOME/dotfiles/onboard/onboard.sh"
    ```
 
-   Only the last command needs administrator rights. Then check that the
-   executable and its modules match. envmaker runs Stow with the Perl named on
-   the first line of the Stow executable, so run the probe with that Perl:
-
-   ```bash
-   cd "$HOME/envmaker"
-   /opt/stow-2.4.1/bin/stow --version
-   head -n 1 /opt/stow-2.4.1/bin/stow
-   # Replace /usr/bin/perl with the interpreter that the previous line printed;
-   # for "#!/usr/bin/env perl", use perl.
-   /usr/bin/perl bin/stow_probe.pl /opt/stow-2.4.1/bin/stow 2.4.1
-   ```
-
-   The probe prints JSON. It must report version `2.4.1` and an existing
-   `Stow.pm`.
-
-3. Preview what will be linked. Use a one-source stack even if you have no
-   personal repository yet; you can add one later without migrating links:
-
-   ```bash
-   bash "$HOME/envmaker/envmaker.sh" --source generic="$DOTFILE_DIR" listdirs
-   bash "$HOME/envmaker/envmaker.sh" --source generic="$DOTFILE_DIR" plan
-   bash "$HOME/envmaker/envmaker.sh" --source generic="$DOTFILE_DIR" --dry-run execstow restow
-   ```
-
-   `listdirs` shows the selected directories, and `plan` shows which file
-   each link will point to. The preview checks selection and ownership but
-   does not run the full Stow simulation, so a successful preview is not a
-   guarantee. Files you edit between preview and apply are used as they are
-   at apply time.
-
-4. Apply, then list the links envmaker recorded:
-
-   ```bash
-   bash "$HOME/envmaker/envmaker.sh" --source generic="$DOTFILE_DIR" execstow restow
-   bash "$HOME/envmaker/envmaker.sh" ls
-   ```
-
-   envmaker refuses to replace existing files or links it does not own.
-   Move such a file out of the way yourself, then apply again. Equal content
-   does not count as ownership. If your home already has links from an older
-   Stow setup, [migrate them](#move-from-existing-stow-links) instead. Do
-   not run plain `stow` to get around a refusal.
-
-5. Start a new shell:
+3. Start a new shell:
 
    ```bash
    exec zsh
    ```
 
    Bash users run `exec bash` instead.
+
+The setup asks at most four questions:
+
+| When                         | Question                                               | Default |
+| ---------------------------- | ------------------------------------------------------ | ------- |
+| Stage 1, envmaker is missing | Clone envmaker to `~/envmaker`?                        | yes     |
+| Stage 2, Stow is missing     | Run `sudo make install`? (sudo asks for your password) | yes     |
+| Stage 4                      | Apply these changes to your home directory?            | yes     |
+| Stage 5                      | Set up a personal repository?                          | **no**  |
+
+`onboard.sh --yes` takes every default, so it skips stage 5.
+`onboard.sh --dry-run` shows what would happen.
+
+### The stages
+
+Each stage is a script in `onboard/`. Run one on its own when you want only
+that step. Every script takes `--help`; the stage scripts also take
+`--dry-run`, `--yes` and `--status` (exit 0 when the stage is done). Stage 4
+is done only while every planned link is applied, so a file you add later
+makes it open again.
+
+| #   | Script                     | What it does                                                      | What it changes                        |
+| --- | -------------------------- | ----------------------------------------------------------------- | -------------------------------------- |
+| 1   | `01_check_requirements.sh` | Checks the tools above and clones envmaker                        | `~/envmaker`                           |
+| 2   | `02_install_stow.sh`       | Downloads Stow 2.4.1, checks its pinned SHA-256, builds, installs | `/opt/stow-2.4.1`                      |
+| 3   | `03_preview.sh`            | Shows the packages and links that would change                    | nothing                                |
+| 4   | `04_apply.sh`              | Shows that preview, asks, then links your home directory          | links in `$HOME`                       |
+| 5   | `05_add_personal.sh`       | Optional: adds your private repository                            | `~/dotfiles-personal`, envmaker config |
+
+`onboard.sh status` shows which stages are done. `onboard.sh preview` runs
+only stage 3. Give any stage by name or number.
+
+envmaker refuses to replace files or links it does not own. Move such a
+file out of the way, then run stage 4 again. If your home already has links
+from an older Stow setup, [migrate them](#move-from-existing-stow-links)
+instead. Do not run plain `stow` to get around a refusal.
+
+<details>
+<summary>Prefer to type the commands yourself?</summary>
+
+Install GNU Stow 2.4.1 under `/opt` as envmaker's
+[Stow prerequisite guide](https://github.com/sasuw/envmaker/blob/90004deb4b9c328163bdcb2f0f6ceb25b4111d13/docs/prerequisites.md)
+describes. Then clone envmaker and use a one-source stack:
+
+```bash
+git clone https://github.com/sasuw/envmaker "$HOME/envmaker"
+bash "$HOME/envmaker/envmaker.sh" --source generic="$HOME/dotfiles" plan
+bash "$HOME/envmaker/envmaker.sh" --source generic="$HOME/dotfiles" --dry-run execstow restow
+bash "$HOME/envmaker/envmaker.sh" --source generic="$HOME/dotfiles" execstow restow
+```
+
+`plan` shows which file each link will point to. The preview checks
+selection and ownership but does not run the full Stow simulation, so a
+successful preview is not a guarantee. `listdirs` shows the selected
+directories and `ls` the links envmaker recorded.
+
+</details>
 
 ### After the install
 
@@ -221,58 +227,63 @@ flowchart LR
     g_zshrc -.-|hidden| p_zshrc
 ```
 
-1. Create an empty private repository with the same layout:
+Run stage 5 (the setup offers it at the end):
 
-   ```bash
-   bash "$HOME/envmaker/envmaker.sh" init "$HOME/dotfiles-personal"
-   ```
+```bash
+"$HOME/dotfiles/onboard/05_add_personal.sh"
+```
 
-   This runs `git init` locally. It creates no remote and publishes nothing.
-   Keep credentials out of Git.
+It asks once, then does five things:
 
-2. Register both repositories, lowest priority first. Keep a copy of any
-   existing configuration, then put these lines into
-   `${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config` (create the
-   directory if needed):
+1. Creates `~/dotfiles-personal` as a local Git repository. It has no remote
+   and publishes nothing. Keep credentials out of Git. `--dir DIR` picks
+   another place.
+2. Registers it after this repository in
+   `${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config`, so it wins. It only
+   adds lines at the end and checks the result with envmaker first. If the
+   file already registers a personal repository, the script uses that one
+   and refuses a different `--dir`. When adding a source, choose a path without
+   control characters or double quotes. Envmaker checks existing source paths.
+3. Makes it the default target of the [helper scripts](#save-path-entries-and-shell-functions)
+   with `writer.default_source=personal`.
+4. Marks the two include files of the helper scripts as private and commits
+   them (`mark_personal_includes.sh`; this is why the helpers accept the
+   repository).
+5. Links the result (stage 4).
 
-   ```text
-   source.generic="$HOME/dotfiles"
-   source.personal="$HOME/dotfiles-personal"
-   ```
+Then add packages under `common/`, `parts/` and `rules/` of your personal
+repository, as in this one, and run `onboard.sh apply`. To see which
+repository provides a file and which copies it hides, run:
 
-   Remove an old `dotfiles_dir` line; envmaker refuses a file that has both.
-   The file is data, not shell code: only a leading `~`, `$HOME` or `${HOME}`
-   is expanded. To keep only the generic layer, keep just the first line.
-   Every registered directory must exist.
+```bash
+bash "$HOME/envmaker/envmaker.sh" explain .zshrc
+```
 
-3. Add packages under `common/`, `parts/` and `rules/` of your personal
-   repository, as in this one. Then preview and apply the stack:
+<details>
+<summary>Prefer to do it by hand?</summary>
 
-   ```bash
-   bash "$HOME/envmaker/envmaker.sh" listdirs
-   bash "$HOME/envmaker/envmaker.sh" plan
-   bash "$HOME/envmaker/envmaker.sh" explain .zshrc
-   bash "$HOME/envmaker/envmaker.sh" --dry-run execstow restow
-   bash "$HOME/envmaker/envmaker.sh" execstow restow
-   bash "$HOME/envmaker/envmaker.sh" ls
-   exec zsh
-   ```
+Create the repository with `bash "$HOME/envmaker/envmaker.sh" init
+"$HOME/dotfiles-personal"`. Register both repositories, lowest priority
+first, in `${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config` (keep a copy of
+an existing file):
 
-   `explain` shows which repository provides a file and which copies it
-   hides. `ls` shows the recorded links without looking at the repositories
-   again.
+```text
+source.generic="$HOME/dotfiles"
+source.personal="$HOME/dotfiles-personal"
+writer.default_source=personal
+```
 
-   For a single run, repeated `--source ID=PATH` options replace the whole
-   configured list, in order:
+Remove an old `dotfiles_dir` line; envmaker refuses a file that has both.
+The file is data, not shell code: only a leading `~`, `$HOME` or `${HOME}`
+is expanded. Every registered directory must exist. Then run
+`"$HOME/dotfiles/onboard/mark_personal_includes.sh"` to make the include
+files private, and `onboard.sh apply`.
 
-   ```bash
-   bash "$HOME/envmaker/envmaker.sh" \
-     --source generic="$DOTFILE_DIR" \
-     --source personal="$HOME/dotfiles-personal" explain .zshrc
-   ```
+For a single run, repeated `--source ID=PATH` options replace the whole
+configured list, in order. `--source` cannot be combined with
+`--dotfiles-dir`, which selects envmaker's single-repository mode.
 
-   `--source` cannot be combined with `--dotfiles-dir`, which selects
-   envmaker's single-repository mode.
+</details>
 
 ### Which copy wins
 
@@ -298,271 +309,45 @@ flowchart LR
   before the generic `*.zsh` includes and before the rest of `.zshrc`. Bash
   does not load it.
 
-### Helper scripts that write configuration
+### Save PATH entries and shell functions
 
-`add_to_path.sh` adds a directory to `PATH`, and `add_function_for_cmd.sh`
-adds a shell function. Both refuse to write to a file that may be published
-unless you ask for it with `--public`. This repository is published, so its
-files count as published. Your personal repository from step 1 counts as
-unknown until it lists its include files as personal. Do that once before
-the first write. You create, stage and commit three files yourself:
-`common/shellutil/.shellinclude/zz-personal-paths.sh`,
-`common/alias/.shellinclude/zz-personal-aliases.sh` and
-`docs/plans/public_release_inventory.json`. First check the repository. This
-block only reads: it writes, stages and commits nothing, and it stops at the
-first problem.
+Two commands save a change in your personal repository for you:
 
-```sh
-(
-  export GIT_OPTIONAL_LOCKS=0
-  stop() { echo "Stop: $*" >&2; exit 1; }
-  cd "$HOME/dotfiles-personal" || stop 'no ~/dotfiles-personal'
-  top=$(git rev-parse --show-toplevel) || stop 'not a Git checkout'
-  here=$(pwd -P)
-  [ "$top" = "$here" ] || stop "the checkout starts at $top"
-  [ ! -e .dotfiles-public-export ] || stop 'this is the published checkout'
-  for op in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
-    op_path=$(git rev-parse --git-path "$op") || stop 'git rev-parse failed'
-    [ ! -e "$op_path" ] || stop "finish or abort the merge, rebase or cherry-pick ($op)"
-  done
-  inventory=docs/plans/public_release_inventory.json
-  todo=
-  for file in common/shellutil/.shellinclude/zz-personal-paths.sh \
-    common/alias/.shellinclude/zz-personal-aliases.sh "$inventory"; do
-    part=$file
-    while :; do
-      [ ! -L "$part" ] || stop "$part is a symlink"
-      case $part in */*) part=${part%/*} ;; *) break ;; esac
-    done
-    [ -f "$file" ] || [ ! -e "$file" ] || stop "$file is not a regular file"
-    [ -e "$file" ] || todo=yes
-    tag=$(git ls-files -v -- "$file") || stop 'git ls-files failed'
-    case $tag in [[:lower:]]* | S*) stop "$file is marked assume-unchanged or skip-worktree" ;; esac
-    change=$(git status --porcelain --no-renames --untracked-files=all -- "$file") ||
-      stop 'git status failed'
-    case $change in D* | ?D*) stop "$file is deleted in Git; restore it or commit the deletion" ;; esac
-    [ -z "$change" ] || { echo "$change"; todo=yes; }
-    if git check-ignore -q -- "$file"; then stop "$file is ignored by Git"
-    elif [ "$?" -ne 1 ]; then stop 'git check-ignore failed'; fi
-  done
-  if [ -e "$inventory" ]; then
-    jq -e '.files | type == "array"' "$inventory" > /dev/null ||
-      stop "$inventory is empty or invalid; repair it and commit nothing until then"
-    for file in common/shellutil/.shellinclude/zz-personal-paths.sh \
-      common/alias/.shellinclude/zz-personal-aliases.sh; do
-      layers=$(jq -c --arg s "$file" '[.files[] | objects | select(.source == $s) | .layer]' \
-        "$inventory") || stop "cannot read $inventory"
-      echo "$file: $layers"
-      case $layers in
-        '[]') todo=yes ;;
-        '["personal"]') ;;
-        *) stop "$inventory has conflicting rows for $file; review them" ;;
-      esac
-    done
-  fi
-  [ -n "$todo" ] || { echo 'Setup is complete; nothing to change or commit.'; exit 0; }
-  echo 'Continue with the steps below.'
-)
+```bash
+add_to_path.sh --no-git "$HOME/tools/bin"
+add_function_for_cmd.sh --no-git show_root 'git rev-parse --show-toplevel'
 ```
 
-The check is advisory: it describes the repository at the moment it runs.
-Keep other editors and Git commands away from `~/dotfiles-personal` until
-you have committed, and run the check again right before each step below.
-Stop whenever the check, a command or a diff shows a path or a change you
-did not expect.
+| Command                   | What it saves         | Where                                                |
+| ------------------------- | --------------------- | ---------------------------------------------------- |
+| `add_to_path.sh`          | A directory on `PATH` | `zz-personal-paths.sh` in your personal repository   |
+| `add_function_for_cmd.sh` | A shell function      | `zz-personal-aliases.sh` in your personal repository |
 
-- `Stop:` names what to fix, for example a deleted include, a symlink, an
-  ignored path, a file that Git is told not to check for changes (set
-  directly or through `core.ignoreStat`; clear it with
-  `git update-index --no-assume-unchanged -- FILE` and
-  `git update-index --no-skip-worktree -- FILE`) or an unfinished merge.
-  Fix it, then run the check again.
-- `Setup is complete` means the three files are committed and the inventory
-  lists each include once as personal. Nothing needs to change or be
-  committed.
-- For an empty or invalid inventory, fix the JSON by hand or restore the
-  committed version with
-  `git restore -- docs/plans/public_release_inventory.json`. Commit nothing
-  until the check passes.
-- Otherwise the check lists the `git status` lines of the three files and,
-  for an existing inventory, the layers it lists for each include. A status
-  line comes from your own edits or an earlier attempt, for example a commit
-  that a hook refused. Make sure the file and its content are yours before
-  you go on, and skip the steps for files that already exist.
+Open a new zsh, or run `soz`, to load the change. `--no-git` only saves the
+file. Without it, the command also commits and pushes, which needs a remote
+on your personal repository. `--dry-run` shows the change first.
 
-Step 1: create the include files that are missing. `set -C` makes the shell
-refuse to replace a file that appeared in the meantime.
+The commands refuse to write into a file that may be published, and this
+repository counts as published. Stage 5 prepares your personal repository so
+that they accept it. To change this repository on purpose, name it and add
+`--public`:
 
-```sh
-(
-  set -eC
-  cd "$HOME/dotfiles-personal"
-  for file in common/shellutil/.shellinclude/zz-personal-paths.sh \
-    common/alias/.shellinclude/zz-personal-aliases.sh; do
-    if [ ! -e "$file" ]; then mkdir -p "${file%/*}"; : > "$file"; fi
-  done
-)
-```
-
-Step 2, without an inventory: write a draft, check it, and only then link it
-to its final name. `ln` refuses to replace an existing file.
-
-```sh
-(
-  set -eC
-  cd "$HOME/dotfiles-personal"
-  draft=docs/plans/public_release_inventory.json.new
-  mkdir -p docs/plans
-  cat > "$draft" <<'EOF'
-{
-  "files": [
-    {"source": "common/shellutil/.shellinclude/zz-personal-paths.sh", "layer": "personal"},
-    {"source": "common/alias/.shellinclude/zz-personal-aliases.sh", "layer": "personal"}
-  ]
-}
-EOF
-  jq -e '.files | length == 2' "$draft" > /dev/null
-  ln "$draft" docs/plans/public_release_inventory.json
-  rm "$draft"
-)
-```
-
-If this stops, the inventory is unchanged and nothing is staged. Delete the
-draft `docs/plans/public_release_inventory.json.new`, fix the cause and run
-the step again.
-
-Step 2, with an existing inventory: keep it. Add only the rows that the
-check showed as `[]` to its `files` list by hand, and leave its other rows
-as they are. Afterwards the check shows `["personal"]` for both includes.
-
-```json
-{"source": "common/shellutil/.shellinclude/zz-personal-paths.sh", "layer": "personal"},
-{"source": "common/alias/.shellinclude/zz-personal-aliases.sh", "layer": "personal"}
-```
-
-Step 3: look at all pending changes, stage the three files and read the
-staged diff of exactly these files.
-
-```sh
-(
-  cd "$HOME/dotfiles-personal" || exit 1
-  git status --short --untracked-files=all
-  git add -- common/shellutil/.shellinclude/zz-personal-paths.sh \
-    common/alias/.shellinclude/zz-personal-aliases.sh \
-    docs/plans/public_release_inventory.json &&
-  git diff --cached -- common/shellutil/.shellinclude/zz-personal-paths.sh \
-    common/alias/.shellinclude/zz-personal-aliases.sh \
-    docs/plans/public_release_inventory.json
-)
-```
-
-The diff may show only new include files and the two inventory rows. If it
-shows anything else, stop and review it before you commit.
-
-Step 4: commit the three files. Other staged or unstaged changes stay as
-they are.
-
-```sh
-(
-  cd "$HOME/dotfiles-personal" || exit 1
-  git commit -m 'Mark the personal includes as private' -- \
-    common/shellutil/.shellinclude/zz-personal-paths.sh \
-    common/alias/.shellinclude/zz-personal-aliases.sh \
-    docs/plans/public_release_inventory.json
-)
-```
-
-If you already keep PATH entries in a personal `path_additions.sh`,
-`add_to_path.sh` writes to the new `zz-personal-paths.sh` from now on; keep
-that file and move the entries from `path_additions.sh` into it before the
-first write.
-
-Then tell the helpers which repository to change:
-
-```sh
-add_to_path.sh --source personal --no-git "$HOME/tools/bin"
-add_function_for_cmd.sh --source personal --no-git show_root 'git rev-parse --show-toplevel'
-```
-
-To leave out `--source personal`, add this line to the registry
-`${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config`:
-
-```text
-writer.default_source=personal
-```
-
-```sh
-add_to_path.sh --no-git "$HOME/other/bin"
-```
-
-To change this repository on purpose, name it and add `--public`:
-
-```sh
+```bash
 add_to_path.sh --source generic --public --no-git "$HOME/tools/bin"
-add_function_for_cmd.sh --layer-root "$HOME/dotfiles" --public --no-git show_top 'git rev-parse --show-toplevel'
 ```
 
-- `--source personal` writes into the root of `source.personal`.
-  `add_to_path.sh` uses `common/shellutil/.shellinclude/zz-personal-paths.sh`
-  there if it exists, otherwise `path_additions.sh` in the same directory.
-  `add_function_for_cmd.sh` uses
-  `common/alias/.shellinclude/zz-personal-aliases.sh`, otherwise `aliases.sh`.
-  If neither exists, the helper refuses. Create and commit that file first,
-  or pass `--file` with a file inside that repository.
-- Without a registered stack, name the repository with `--layer-root DIR`, or
-  a file with `--file FILE`. `--source` and `--layer-root` cannot be
-  combined. With both `--layer-root` and `--file`, the file must be inside
-  that root and belong to its Git repository.
-- Without `--source`, `--layer-root` or `--file`, the helpers use the source
-  named by `writer.default_source`, exactly as `--source ID` would. Without
-  that line, or with an empty value, they refuse and ask for a destination.
-  An ID that is not registered, a line that appears twice, and the line in a
-  registry without `source.*` entries are errors; the helpers never fall back
-  to another repository. envmaker ignores the line.
-- How the helpers decide whether the final file, after following symlinks,
-  is published:
-  1. A `.dotfiles-public-export` file in the file's directory or in any
-     directory above it marks it as published. This repository has one at
-     its root.
-  2. Otherwise only `docs/plans/public_release_inventory.json` at the root of
-     the file's Git checkout counts. Its `files` row for the file's path
-     decides: `personal` and `excluded` are private, `generic` is published.
-     A file without a row is unknown, and so is a file outside any Git
-     checkout. An inventory in a subdirectory is ignored.
-  3. A file listed as private that has more than one hard link is unknown:
-     its other names might be published.
-
-  The helpers read only `source` and `layer` of each `files` row; reading the
-  inventory needs `jq`.
-
-- A published or unknown file needs an explicit destination and `--public`.
-  The default never writes there, even with `--public`.
-- Just before appending, and before a preview, the helpers check the file
-  again: the same file, reached through the same directories, with the same
-  result. Otherwise they stop without writing.
-- `--dry-run` shows the change. Without `--no-git`, the helper stages,
-  commits and pushes the changed file. Before that it checks that the file is
-  tracked and unchanged, that the branch is not detached and that a push
-  remote exists; a `--dry-run` without `--no-git` runs these checks too.
-  A refusal leaves the file, the Git index and the branch unchanged in every
-  mode.
-- `add_function_for_cmd.sh` refuses a function name that its own repository
-  or any registered repository already defines in its shell startup files or
-  includes, and a name that is already a zsh command or builtin unless you
-  pass `--force`. It refuses to run while the registry is invalid, whichever
-  destination option you use. It also refuses when it cannot read a scanned
-  repository, a directory below its `common/` or `parts/`, or a shell file
-  there, or cannot resolve a symlink among them, because the duplicate check
-  would be incomplete.
+The [helper scripts reference](docs/helper_scripts.md) lists every option,
+explains how a file counts as published, and says what to do when
+`mark_personal_includes.sh` stops.
 
 For a new application include, run
 `dotfiles_add_application_config <layer-root> <application-name> [config-name]`
 in an interactive zsh. It creates
 `parts/application/APP/CONFIG/.shellinclude/CONFIG_APP.sh`, or `APP.sh` when
 `CONFIG` equals `APP` (`CONFIG` defaults to `default`). It never overwrites a
-file and does not touch Git. The repository
-needs a `parts/application` directory; without it the function only reports
-"Invalid destination or configuration name".
+file and does not touch Git. The repository needs a `parts/application`
+directory; without it the function only reports "Invalid destination or
+configuration name".
 
 ## Move from existing Stow links
 
@@ -625,12 +410,13 @@ Before you send a change, run:
 ```bash
 bash tests/add_to_path_test.sh
 python3 -I tests/explicit_destinations_test.py
+python3 -I tests/onboard_test.py
 python3 -I tests/startup_discovery_test.py
 python3 -I scripts/scan_public.py --root .
 ```
 
-The tests cover the PATH helper, the helpers' destination options, and
-`DOTFILE_DIR` and version-pin handling. The scan needs Gitleaks 8.16.0 and is
+The tests cover the PATH helper, the helpers' destination options, the
+onboarding scripts, and `DOTFILE_DIR` and version-pin handling. The scan needs Gitleaks 8.16.0 and is
 the only check CI runs; see the [scan policy](docs/public_scan.md). Check changed shell files with `bash -n`
 and `shellcheck`, or `zsh -n` for zsh files. There is nothing to compile.
 Before each release, the maintainers also run a private check for names and

@@ -1,0 +1,3 @@
+envmaker: Source directory not found (generic): @ROOT@/home/no-such-checkout
+Dotfiles directory is not configured.
+Create @ROOT@/home/.config/envmaker/config with dotfiles_dir=/path/to/dotfiles, or pass --dotfiles-dir PATH.

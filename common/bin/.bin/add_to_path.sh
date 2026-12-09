@@ -41,8 +41,8 @@ docs/plans/public_release_inventory.json at the root of its Git checkout
 decides: layer personal or excluded is private, generic is exported, a file
 without a row, or with several hard links, is unclassified. An exported or
 unclassified file needs an explicit destination and --public. So a personal
-source needs its include listed as personal in its own inventory first; see
-"Helper scripts that write configuration" in README.md.
+source needs its include listed as personal in its own inventory first;
+onboard/mark_personal_includes.sh does that. See docs/helper_scripts.md.
 --source excludes --layer-root.
 By default FILE must be tracked and unchanged. Commit only FILE and push
 the current branch. Missing directories are saved but skipped at startup.

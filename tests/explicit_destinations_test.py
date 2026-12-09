@@ -895,6 +895,18 @@ class DestinationTests(unittest.TestCase):
 
 
 MARKER = '.dotfiles-public-export'
+ONBOARD = next((p for p in (ROOT / 'export/public/onboard', ROOT / 'onboard') if p.is_dir()),
+               ROOT / 'onboard')
+MARK = ONBOARD / 'mark_personal_includes.sh'
+HELPER_HEADING = '### Save PATH entries and shell functions'
+
+
+def public_file(name):
+    """NAME in the private export inputs, or in the public clone."""
+    for base in (ROOT / 'export/public', ROOT):
+        if (base / name).is_file():
+            return base / name
+    raise FileNotFoundError(name)
 INVENTORY = 'docs/plans/public_release_inventory.json'
 SCRIPTS = ('add_to_path.sh', 'add_function_for_cmd.sh')
 PATHS_ZZ = zz_relative('add_to_path.sh', 'personal')
@@ -1512,15 +1524,14 @@ class GuardTests(unittest.TestCase):
 
     def readme_text(self):
         """The public README, or the exported README.md in the public clone."""
-        for readme in (ROOT / 'export/public/README.md', ROOT / 'README.md'):
-            if readme.is_file() and 'Helper scripts that write configuration' in readme.read_text():
-                return readme.read_text()
-        self.fail('no README with the writer section')
+        text = public_file('README.md').read_text()
+        self.assertIn(HELPER_HEADING, text)
+        return text
 
     def readme_section(self):
-        """The ```sh and ```text blocks of the public README writer section."""
+        """The ```sh and ```text blocks of the README's helper section."""
         text = self.readme_text()
-        start = text.index('### Helper scripts that write configuration')
+        start = text.index(HELPER_HEADING)
         section = text[start:re.compile(r'\n#{1,3} ').search(text, start + 1).start()]
         blocks = []
         for part in section.split('\n```')[1::2]:
@@ -1555,19 +1566,13 @@ class GuardTests(unittest.TestCase):
                               cwd=self.home, stdin=subprocess.DEVNULL, text=True,
                               capture_output=True, timeout=300)
 
-    def setup_blocks(self):
-        """The README check (the first ```sh block) and its four manual steps."""
-        blocks = [body for kind, body in self.readme_section() if kind == 'sh']
-        steps = {}
-        for name, marker in (('create', ': > "$file"'), ('inventory', 'ln "$draft"'),
-                             ('stage', 'git add --'), ('commit', 'git commit')):
-            found = [body for body in blocks[1:] if marker in body]
-            self.assertEqual(len(found), 1, f'one README step with {marker}')
-            steps[name] = found[0]
-        return blocks[0], steps
+    def mark(self, *args, tools=None):
+        """Run onboard/mark_personal_includes.sh from $HOME (default repository)."""
+        command = ' '.join(['bash', shlex.quote(str(MARK)), *map(shlex.quote, args)])
+        return self.run_shell(command, tools=tools)
 
     def inspect(self):
-        return self.run_shell(self.setup_blocks()[0])
+        return self.mark('--check')
 
     def expect_stop(self, text, repo, *outside):
         """The check stops with TEXT and changes no byte, index, ref or Git state."""
@@ -1576,15 +1581,15 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('Stop: ', result.stderr)
         self.assertIn(text, result.stderr)
-        self.assertNotIn('Continue', result.stdout)
+        self.assertNotIn('Pending setup', result.stdout)
         self.assertNotIn('Setup is complete', result.stdout)
         self.assertEqual(self.setup_state(repo, *outside), before)
 
-    def run_steps(self, *names, tools=None):
-        steps = self.setup_blocks()[1]
-        for name in names:
-            result = self.run_shell(steps[name], tools=tools)
-            self.assertEqual(result.returncode, 0, f'{name}: {result.stdout}{result.stderr}')
+    def run_setup(self, tools=None):
+        """The whole setup: create, inventory, stage and commit, answering yes."""
+        result = self.mark('--yes', tools=tools)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
 
     def setup_state(self, repo, *outside):
         """Entries below REPO and each OUTSIDE (symlinks as targets, directories as None),
@@ -1642,50 +1647,46 @@ class GuardTests(unittest.TestCase):
     SETUP_PATHS = {PATHS_ZZ, ALIAS_ZZ, INVENTORY}
 
     def test_readme_examples_work_as_written(self):
-        """The README writer section runs as written against its documented layout."""
+        """The README's helper commands run as written once stage 5 has prepared the
+        personal repository."""
         generic, personal = self.public_layout()
-        commands = []
-        for kind, body in self.readme_section():
-            if kind == 'text':
-                commands.append(f"printf '%s\\n' {shlex.quote(body.strip())}"
-                                f' >> "$XDG_CONFIG_HOME/envmaker/config"')
-            elif kind == 'sh':
-                commands.append(body)
-        self.assertGreaterEqual(len(commands), 5)
+        self.assertIn('writer.default_source=personal', self.readme_text())
+        self.run_setup()
+        with self.registry.open('a') as registry:
+            registry.write('writer.default_source=personal\n')
+        commands = [body for kind, body in self.readme_section() if kind in ('sh', 'bash')]
+        self.assertEqual(len(commands), 2, commands)
         result = self.run_shell('\n'.join(commands))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         paths = (personal / zz_relative('add_to_path.sh', 'personal')).read_text()
         self.assertIn('/tools/bin', paths)
-        self.assertIn('/other/bin', paths)
         self.assertIn('show_root', (personal / zz_relative('add_function_for_cmd.sh',
                                                             'personal')).read_text())
         self.assertIn('/tools/bin', (generic / PATH_REL).read_text())
-        self.assertIn('show_top', (generic / ALIAS_REL).read_text())
         # Without --public the same write to the published checkout is refused.
         result = self.run_shell('add_to_path.sh --source generic --no-git "$HOME/third/bin"')
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('is exported to the public repository', result.stderr)
 
     def test_readme_setup_check_only_reads(self):
-        """The check has no writing command, turns optional Git locks off and leaves a
-        fresh checkout unchanged."""
-        inspection = self.setup_blocks()[0]
-        self.assertIn('export GIT_OPTIONAL_LOCKS=0', inspection)
-        for word in ('git add', 'git commit', 'git rm', 'git reset', 'git restore',
-                     'mkdir', 'ln ', 'rm ', 'mv ', 'touch', 'cat >', ': >'):
-            self.assertNotIn(word, inspection)
+        """--check and --dry-run leave a fresh checkout unchanged, whatever they print."""
         _, personal = self.public_layout()
         before = self.setup_state(personal)
+        for flags in (['--check'], ['--dry-run'], ['--status']):
+            with self.subTest(flags=flags):
+                result = self.mark(*flags)
+                self.assertEqual(result.returncode, 0 if flags != ['--status'] else 1,
+                                 result.stdout + result.stderr)
+                self.assertEqual(self.setup_state(personal), before)
         result = self.inspect()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('Continue with the steps below.', result.stdout)
-        self.assertEqual(self.setup_state(personal), before)
+        self.assertIn('Pending setup', result.stdout)
+        self.assertIn('Run this script without --check', result.stdout)
 
     def test_readme_setup_fresh_repository(self):
         """Cases 1-2, normal route: the manual steps commit exactly the three files."""
         _, personal = self.public_layout()
         head = self.git(personal, 'rev-parse', 'HEAD')
-        self.run_steps('create', 'inventory', 'stage', 'commit')
+        self.run_setup()
         self.assertEqual(self.git(personal, 'rev-parse', 'HEAD~1'), head)
         self.assertEqual(self.git(personal, 'log', '-1', '--format=%s'),
                          'Mark the personal includes as private')
@@ -1705,34 +1706,31 @@ class GuardTests(unittest.TestCase):
         _, personal = self.public_layout()
         inventory = personal / INVENTORY
         draft = personal / (INVENTORY + '.new')
-        steps = self.setup_blocks()[1]
-        self.run_steps('create')
-        inventory.parent.mkdir(parents=True)
         tools = self.root / 'tools-short-write'
         tools.mkdir()
-        # A cat that writes only part of its input and then exits STATUS.
-        (tools / 'cat').write_text('#!/bin/sh\nhead -c 40\nexit "$SHORT_WRITE_STATUS"\n')
-        (tools / 'cat').chmod(0o755)
+        # A jq that writes only part of the new inventory and then exits STATUS.
+        real_jq = shutil.which('jq', path=self.env['PATH'])
+        (tools / 'jq').write_text(
+            '#!/bin/sh\n'
+            'case "$1" in -n) head -c 40 /dev/zero | tr "\\0" x; exit "$SHORT_WRITE_STATUS" ;; esac\n'
+            f'exec {real_jq} "$@"\n')
+        (tools / 'jq').chmod(0o755)
+        head = self.git(personal, 'rev-parse', 'HEAD')
         for status in ('0', '1'):
             with self.subTest(short_write_status=status):
                 self.env['SHORT_WRITE_STATUS'] = status
                 self.addCleanup(lambda: draft.unlink(missing_ok=True))
-                before = self.setup_state(personal)
-                result = self.run_shell(steps['inventory'], tools=tools)
+                result = self.mark('--yes', tools=tools)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(inventory.exists() or inventory.is_symlink())
                 self.assertEqual(len(draft.read_bytes()), 40)
-                # Only the draft is new; the index, HEAD and refs are unchanged.
-                after = self.setup_state(personal)
-                after[0].pop(str(draft.relative_to(personal)))
-                self.assertEqual(after, before)
-                # The draft is outside the staged paths; the check still passes.
-                result = self.inspect()
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn('Continue', result.stdout)
+                # Nothing is staged or committed; HEAD and the index are unchanged.
+                self.assertEqual(self.git(personal, 'rev-parse', 'HEAD'), head)
+                self.assertEqual(self.git(personal, 'diff', '--cached', '--name-only'), '')
                 # A leftover draft refuses the next run until it is deleted.
-                result = self.run_shell(steps['inventory'])
+                result = self.mark('--yes')
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('leftover draft', result.stderr)
                 self.assertFalse(inventory.exists())
                 self.assertEqual(len(draft.read_bytes()), 40)
                 draft.unlink()
@@ -1741,12 +1739,12 @@ class GuardTests(unittest.TestCase):
                 plans = inventory.parent
                 plans.chmod(0o555)
                 self.addCleanup(plans.chmod, 0o755)
-                before = self.setup_state(personal)
-                result = self.run_shell(steps['inventory'])
+                result = self.mark('--yes')
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(self.setup_state(personal), before)
+                self.assertFalse(inventory.exists())
+                self.assertEqual(self.git(personal, 'rev-parse', 'HEAD'), head)
                 plans.chmod(0o755)
-        self.run_steps('inventory', 'stage', 'commit')
+        self.run_setup()
         self.assertEqual(self.committed(personal), self.SETUP_PATHS)
         self.assertFalse(draft.exists())
         for text in ('', '{\n  "files": [\n', '[]\n', '{"files": {}}\n'):
@@ -1759,7 +1757,7 @@ class GuardTests(unittest.TestCase):
     def test_readme_setup_refuses_deleted_targets(self):
         """Case 3: a target deleted in the index or in the working tree stops the check."""
         _, personal = self.public_layout()
-        self.run_steps('create', 'inventory', 'stage', 'commit')
+        self.run_setup()
         for relative in sorted(self.SETUP_PATHS):
             path = personal / relative
             for case in ('staged', 'working tree', 'staged and recreated', 'untracked again'):
@@ -1824,15 +1822,21 @@ class GuardTests(unittest.TestCase):
                           '!docs/plans/\n')
         result = self.inspect()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.run_steps('create', 'inventory', 'stage', 'commit')
+        self.run_setup()
         self.assertEqual(self.committed(personal), self.SETUP_PATHS)
         self.assertEqual(self.porcelain(personal), {'?? .gitignore'})
         self.expect_writers_accept(personal)
 
     def test_readme_setup_untracked_shown_whatever_status_config(self):
-        """Case 6 after steps 1-2: status.showUntrackedFiles never hides the pending files."""
+        """status.showUntrackedFiles never hides the pending files from --check."""
         _, personal = self.public_layout()
-        self.run_steps('create', 'inventory')
+        for relative in (PATHS_ZZ, ALIAS_ZZ):
+            (personal / relative).parent.mkdir(parents=True, exist_ok=True)
+            (personal / relative).write_text('')
+        (personal / INVENTORY).parent.mkdir(parents=True, exist_ok=True)
+        (personal / INVENTORY).write_text(json.dumps({'files': [
+            {'source': PATHS_ZZ, 'layer': 'personal'},
+            {'source': ALIAS_ZZ, 'layer': 'personal'}]}) + '\n')
         for setting in ('normal', 'no'):
             with self.subTest(showUntrackedFiles=setting):
                 self.git(personal, 'config', 'status.showUntrackedFiles', setting)
@@ -1841,16 +1845,14 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 for relative in self.SETUP_PATHS:
                     self.assertIn(f'?? {relative}\n', result.stdout)
-                self.assertIn('Continue with the steps below.', result.stdout)
+                self.assertIn('Pending setup', result.stdout)
                 self.assertNotIn('Setup is complete', result.stdout)
                 self.assertEqual(self.setup_state(personal), before)
-        # Step 3 shows the same untracked files before it stages them.
-        result = self.run_shell(self.setup_blocks()[1]['stage'])
+        # The run shows the same untracked files before it stages and commits them.
+        result = self.mark('--yes')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        status = result.stdout[:result.stdout.index('diff --git')]
         for relative in self.SETUP_PATHS:
-            self.assertIn(f'?? {relative}\n', status)
-        self.run_steps('commit')
+            self.assertIn(f'?? {relative}\n', result.stdout)
         self.assertEqual(self.committed(personal), self.SETUP_PATHS)
         result = self.inspect()
         self.assertIn('Setup is complete; nothing to change or commit.', result.stdout)
@@ -1865,7 +1867,7 @@ class GuardTests(unittest.TestCase):
         core.ignoreStat) stops the check, so a hidden edit cannot pass as complete."""
         _, personal = self.public_layout()
         self.git(personal, 'config', 'core.ignoreStat', 'true')
-        self.run_steps('create', 'inventory', 'stage', 'commit')
+        self.run_setup()
         self.assertEqual(self.committed(personal), self.SETUP_PATHS)
         inventory = personal / INVENTORY
         data = json.loads(inventory.read_text())
@@ -1880,7 +1882,7 @@ class GuardTests(unittest.TestCase):
         result = self.inspect()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f' M {INVENTORY}\n', result.stdout)
-        self.assertIn('Continue with the steps below.', result.stdout)
+        self.assertIn('Pending setup', result.stdout)
         self.git(personal, 'checkout', '-q', '--', INVENTORY)
         for relative in sorted(self.SETUP_PATHS):
             for flag in ('--assume-unchanged', '--skip-worktree'):
@@ -1895,7 +1897,8 @@ class GuardTests(unittest.TestCase):
         self.assertIn('Setup is complete; nothing to change or commit.', result.stdout)
 
     def test_readme_setup_retry_after_refused_commit(self):
-        """Case 6: a rerun names the pending files, and the steps then commit only them."""
+        """Case 6: a refused commit leaves the files staged; a rerun names them and then
+        commits only them."""
         _, personal = self.public_layout()
         bystander = personal / 'notes.md'
         bystander.write_text('draft\n')
@@ -1903,27 +1906,24 @@ class GuardTests(unittest.TestCase):
         hook.parent.mkdir(exist_ok=True)
         hook.write_text('#!/bin/sh\nexit 1\n')
         hook.chmod(0o755)
-        steps = self.setup_blocks()[1]
-        self.run_steps('create', 'inventory', 'stage')
         head = self.git(personal, 'rev-parse', 'HEAD')
-        result = self.run_shell(steps['commit'])
+        result = self.mark('--yes')
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('The files stay staged', result.stderr)
         self.assertEqual(self.git(personal, 'rev-parse', 'HEAD'), head)
         before = self.setup_state(personal)
         result = self.inspect()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for relative in self.SETUP_PATHS:
             self.assertIn(f'A  {relative}\n', result.stdout)
-        self.assertIn('Continue with the steps below.', result.stdout)
+        self.assertIn('Pending setup', result.stdout)
         self.assertEqual(self.setup_state(personal), before)
-        # Rerunning the inventory step on the existing file changes nothing.
-        inventory = (personal / INVENTORY).read_bytes()
-        result = self.run_shell(steps['inventory'])
+        # Without --yes and without a terminal, the run asks and therefore stops.
+        result = self.mark()
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((personal / INVENTORY).read_bytes(), inventory)
-        (personal / (INVENTORY + '.new')).unlink()
+        self.assertEqual(self.git(personal, 'rev-parse', 'HEAD'), head)
         hook.unlink()
-        self.run_steps('create', 'stage', 'commit')
+        self.run_setup()
         self.assertEqual(self.git(personal, 'rev-parse', 'HEAD~1'), head)
         self.assertEqual(self.committed(personal), self.SETUP_PATHS)
         self.assertEqual(self.porcelain(personal), {'?? notes.md'})
@@ -1977,18 +1977,18 @@ class GuardTests(unittest.TestCase):
                     result = self.inspect()
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn(text, result.stderr)
-                    self.assertNotIn('Continue', result.stdout)
+                    self.assertNotIn('Pending setup', result.stdout)
                     self.assertEqual((self.setup_state(generic), self.setup_state(real)),
                                      before)
                 finally:
                     personal.unlink()
         result = self.inspect()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn('no ~/dotfiles-personal', result.stderr)
+        self.assertIn(f'no {personal}', result.stderr)
 
     def test_readme_setup_keeps_existing_work(self):
-        """Case 8: an existing inventory keeps its rows, only missing rows are added by
-        hand, and the commit takes only the setup files."""
+        """Case 8: an existing inventory keeps its rows, the script adds only the missing
+        rows, and the commit takes only the setup files."""
         _, personal = self.public_layout()
         settings = personal / 'common/personal/.shellinclude/zz-personal-settings.sh'
         aliases = personal / zz_relative('add_function_for_cmd.sh', 'personal')
@@ -2024,20 +2024,19 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for relative in rows:
             self.assertIn(f'{relative}: []\n', result.stdout)
-        self.assertIn('Continue with the steps below.', result.stdout)
-        # Step 2 by hand: add only the missing rows and keep the existing one.
-        data = json.loads(inventory.read_text())
-        data['files'].extend(rows.values())
-        inventory.write_text(json.dumps(data, indent=2) + '\n')
+        self.assertIn('Pending setup', result.stdout)
+        # The inventory is modified in the working tree; the run commits that edit.
+        self.run_setup()
         result = self.inspect()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for relative in rows:
             self.assertIn(f'{relative}: ["personal"]\n', result.stdout)
-        self.run_steps('create', 'stage', 'commit')
         self.assertEqual(self.git(personal, 'rev-parse', 'HEAD~1'), head)
         self.assertEqual(self.committed(personal), {PATHS_ZZ, INVENTORY})
-        self.assertEqual(json.loads(self.git(personal, 'show', f'HEAD:{INVENTORY}'))['files'],
-                         [existing_row, *rows.values()])
+        committed = json.loads(self.git(personal, 'show', f'HEAD:{INVENTORY}'))['files']
+        self.assertEqual(committed[0], existing_row)
+        self.assertEqual(sorted(committed[1:], key=lambda row: row['source']),
+                         sorted(rows.values(), key=lambda row: row['source']))
         self.assertEqual(aliases.read_bytes(), aliases_before)
         self.assertEqual(self.porcelain(personal),
                          {'M  rules/tool',
@@ -2055,12 +2054,9 @@ class GuardTests(unittest.TestCase):
 
     def test_readme_migration_from_path_additions(self):
         """A personal path_additions.sh moves into the kept zz-personal-paths.sh."""
-        text = self.readme_text()
-        start = text.index('### Helper scripts that write configuration')
-        section = text[start:re.compile(r'\n#{1,3} ').search(text, start + 1).start()]
-        prose = ''.join(section.split('\n```')[0::2])
-        advice = [p for p in (' '.join(p.split()) for p in prose.split('\n\n'))
-                  if 'keep that file' in p]
+        prose = public_file('docs/helper_scripts.md').read_text()
+        advice = [p for p in (' '.join(p.split()) for p in re.split(r'\n\n|\n(?=- )', prose))
+                  if 'keep that file' in p.lower()]
         self.assertEqual(len(advice), 1, advice)
         self.assertIn('path_additions.sh', advice[0])
         self.assertNotRegex(advice[0].lower(), r'\b(delete|remove|rm)\b')
@@ -2072,7 +2068,7 @@ class GuardTests(unittest.TestCase):
         legacy.write_text(f'# personal PATH entries\n{entry}\n')
         self.git(personal, 'add', '.')
         self.git(personal, 'commit', '-qm', 'legacy PATH entries')
-        self.run_steps('create', 'inventory', 'stage', 'commit')
+        self.run_setup()
         # The documented migration: keep zz-personal-paths.sh, move the entries.
         self.assertEqual(zz_paths.read_text(), '')
         zz_paths.write_text(f'{entry}\n')
@@ -2092,7 +2088,7 @@ class GuardTests(unittest.TestCase):
     def test_usage_examples_work_as_written(self):
         """The --help examples run as written once the personal includes are private."""
         self.public_layout()
-        self.run_steps('create', 'inventory', 'stage', 'commit')
+        self.run_setup()
         with self.registry.open('a') as registry:
             registry.write('writer.default_source=personal\n')
         (self.home / 'private').mkdir()

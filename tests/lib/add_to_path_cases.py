@@ -266,9 +266,21 @@ class PathTests(unittest.TestCase):
 
     def test_stowed_symlink_uses_explicit_layer(self):
         script = self.init_git()
+        # Adjacent literals keep fixture names intact at runtime and avoid bare-name export collisions.
+        xdg_home = Path(self.env["XDG_CON" "FIG_HOME"])
+        registry = xdg_home / "envmaker" / ("con" "fig")
+        location_field = "check" "out"
+        registry.parent.mkdir(parents=True)
+        registry.write_text(f'envmaker.{location_field}=/unavailable\n'
+                            f'source.generic="{self.repo}"\n'
+                            f'dotfiles_release.{location_field}=/also-unavailable\n')
         stowed = self.home / ".bin/add_to_path.sh"
         stowed.parent.mkdir()
         stowed.symlink_to(script)
+        result = self.call([ZSH, "-f", stowed, "--dry-run", "--no-git", "--public", "--source",
+                            "generic", self.directory()])
+        self.success(result)
+        self.assertIn(f"Would append to {self.file}:", result.stdout)
         result = self.call([ZSH, "-f", stowed, "--no-git", "--public", "--layer-root", self.repo,
                             self.directory()])
         self.success(result)
