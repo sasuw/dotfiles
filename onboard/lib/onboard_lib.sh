@@ -11,6 +11,7 @@ ONBOARD_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 ONBOARD_ROOT=$(CDPATH='' cd -- "$ONBOARD_DIR/.." && pwd -P)
 ENVMAKER_DIR=${ENVMAKER_DIR:-$HOME/envmaker}
 ENVMAKER_URL=${ENVMAKER_URL:-https://github.com/sasuw/envmaker}
+readonly ENVMAKER_REV=dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c
 PERSONAL_DIR=${ONBOARD_PERSONAL_DIR:-$HOME/dotfiles-personal}
 STOW_VERSION=2.4.1
 # envmaker always runs /opt/stow-2.4.1/bin/stow; the override is for tests.
@@ -183,8 +184,18 @@ registry_addition() {
 }
 
 require_envmaker() {
-  [ -f "$ENVMAKER_DIR/envmaker.sh" ] ||
+  local actual
+  if [ ! -e "$ENVMAKER_DIR" ] && [ ! -L "$ENVMAKER_DIR" ]; then
     die "no envmaker at $ENVMAKER_DIR. Run 01_check_requirements.sh first."
+  fi
+  # Resolve the .git directory or worktree file at this path, without discovery.
+  if ! actual=$(git -C "$ENVMAKER_DIR" --git-dir=.git rev-parse --verify 'HEAD^{commit}' 2>/dev/null); then
+    die "cannot resolve envmaker HEAD at $ENVMAKER_DIR (expected $ENVMAKER_REV)."
+  fi
+  [ "$actual" = "$ENVMAKER_REV" ] ||
+    die "envmaker at $ENVMAKER_DIR: expected HEAD $ENVMAKER_REV, found $actual."
+  [ -f "$ENVMAKER_DIR/envmaker.sh" ] ||
+    die "$ENVMAKER_DIR has no envmaker.sh."
 }
 
 # envmaker OPTIONS FUNCTION [ARGS]: without registered sources it uses this
@@ -261,6 +272,7 @@ stack_load() {
 # --list prints every link.
 preview_stack() {
   local dir plan_log dry_log
+  require_envmaker
   dir=$(onboard_log_dir) || exit 1
   plan_log=$dir/plan.json
   dry_log=$dir/dry_run.json

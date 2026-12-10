@@ -29,6 +29,7 @@ Options:
   -y, --yes      Take the default answer to every question (stage 5 stays off
                  unless you name it)
   -n, --dry-run  Show what would happen
+                 Without envmaker, preview stage 1 and defer later stages
       --list     With preview: print every link
   -h, --help     Show this help
 EOF
@@ -112,6 +113,14 @@ for stage in 1 2 4; do
     printf '\nStage %s: done (%s)\n' "$stage" "$line"
   else
     run_stage "$stage"
+  fi
+  if [ "$stage" = 1 ] && has_flag -n --dry-run &&
+    [ ! -e "$ENVMAKER_DIR" ] && [ ! -L "$ENVMAKER_DIR" ]; then
+    say ''
+    say 'Later stages are deferred until envmaker is available.'
+    say "Run $ONBOARD_NAME check to get envmaker, then $ONBOARD_NAME --dry-run to preview them."
+    say 'Dry run: nothing was changed.'
+    exit 0
   fi
 done
 

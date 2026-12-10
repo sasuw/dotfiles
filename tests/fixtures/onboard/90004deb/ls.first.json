@@ -1,1 +1,0 @@
-{"generation":"generation_40ac36ce45b26deab78c01c0849172c9","pending":false,"targets":[{"owned":true,"owner":{"entry_type":"file","mode":436,"package_relative":"common/base","source_entry":"@ROOT@/home/dotfiles/common/base/.zshrc","source_id":"generic"},"shadowed":[],"target":".zshrc"}]}

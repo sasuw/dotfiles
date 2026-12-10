@@ -75,6 +75,7 @@ install_privileged() {
 }
 
 if [ "$ONBOARD_STATUS" = 1 ]; then
+  require_envmaker 2>&1
   if probe_stow; then say "Stow $STOW_VERSION at $STOW_ROOT"; exit 0; fi
   say "Stow $STOW_VERSION not installed at $STOW_ROOT"
   exit 1

@@ -1,7 +1,20 @@
 #!/usr/bin/env bash
 # Capture the real envmaker and Stow output the onboarding scripts act on.
 # The captures feed tests/onboard_test.py. See PROVENANCE.md next to them.
+
+# Sourcing this file lets the fixture tests exercise the publication boundary.
+publish_captures() {
+  local script_dir
+  script_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+  python3 -I -B "$script_dir/../capture_scrub.py" publish-onboard "$@"
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+  return
+fi
+
 set -euo pipefail
+umask 022
 
 script_name="${0##*/}"
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -16,12 +29,15 @@ pinned Stow in a disposable HOME, and write scrubbed captures into --out,
 which must not exist. STOW_VERSION (default 2.4.1) selects
 /opt/stow-<version>/bin/stow, as envmaker does.
 
-Everything runs under env -i with the disposable HOME and XDG roots,
+Everything runs under env -i with the disposable HOME, XDG roots and TMPDIR,
 PATH=/usr/bin:/bin and LC_ALL=C, from an empty working directory, so nothing
 of the caller's home or configuration is read or written. The disposable root
 becomes @ROOT@ in every capture; the Perl interpreter, the Stow module path and
 the envmaker checkout of this machine become @PERL@, @STOW_MODULE@ and
-@ENVMAKER@. Nothing else is rewritten.
+@ENVMAKER@. In recover inspect, the boot ID and nonempty filesystem UUIDs
+become @BOOT_ID@ and @FS_UUID@. The producer also normalizes the journal IDs,
+process and filesystem numbers, and timestamps. A failed capture, invalid identifier
+or remaining UUID-shaped token prevents publication.
 
 States captured, in the order they happen:
   ls.initial        ls before any apply
@@ -58,7 +74,7 @@ HELP
 }
 
 die() {
-  printf '%s: %s\n' "$script_name" "$*" >&2
+  printf '%s: %s\n' "$script_name" "$*" >&"${die_fd:-2}"
   exit 1
 }
 
@@ -88,6 +104,7 @@ if [[ -z "$onboard" ]]; then
 fi
 STOW_VERSION=${STOW_VERSION:-2.4.1}
 stow_exe=/opt/stow-$STOW_VERSION/bin/stow
+hash python3 2>&- || die 'Python 3 is required'
 for tool in jq git perl sed cmp; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
@@ -95,7 +112,7 @@ done
   die "$envmaker_dir is no envmaker checkout"
 [[ -x "$stow_exe" ]] || die "$stow_exe is not installed"
 [[ -x "$onboard/mark_personal_includes.sh" ]] || die "no onboarding scripts at $onboard"
-[[ ! -e "$out" ]] || die "$out exists"
+[[ ! -e "$out" && ! -L "$out" ]] || die "$out exists"
 envmaker_dir=$(CDPATH='' cd -- "$envmaker_dir" && pwd -P)
 envmaker_rev=$(git -C "$envmaker_dir" rev-parse HEAD 2>/dev/null) || envmaker_rev=unknown
 if [[ "$dry_run" == true ]]; then
@@ -106,24 +123,28 @@ fi
 root=$(mktemp -d "${TMPDIR:-/tmp}/onboard-capture.XXXXXX") || die 'cannot create a temporary directory'
 root=$(CDPATH='' cd -- "$root" && pwd -P)
 trap 'rm -rf -- "$root"' EXIT
-mkdir -p -- "$out"
-out=$(CDPATH='' cd -- "$out" && pwd -P)
+# Keep capture writes under the disposable root until validation succeeds.
+destination=$out
+out=$root/captures
 
 home=$root/home
 generic=$home/dotfiles
 personal=$home/dotfiles-personal
 cwd=$root/cwd
-mkdir -p -- "$home" "$cwd" "$generic/common/base" "$generic/common/replacement" \
+mkdir -p -- "$out" "$home" "$cwd" "$root/tmp" "$generic/common/base" "$generic/common/replacement" \
   "$generic/parts" "$generic/rules"
 touch "$generic/parts/.gitkeep" "$generic/rules/.gitkeep"
 printf '# zshrc\n' >"$generic/common/base/.zshrc"
 
 emit_env() {
   printf '%s\n' "HOME=$1" "XDG_CONFIG_HOME=$1/.config" "XDG_STATE_HOME=$1/.local/state" \
-    "XDG_DATA_HOME=$1/.local/share" "XDG_CACHE_HOME=$1/.cache" PATH=/usr/bin:/bin LC_ALL=C \
+    "XDG_DATA_HOME=$1/.local/share" "XDG_CACHE_HOME=$1/.cache" "TMPDIR=$root/tmp" \
+    PATH=/usr/bin:/bin LC_ALL=C \
     "GIT_CONFIG_GLOBAL=$1/.gitconfig" GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=Capture \
     GIT_COMMITTER_NAME=Capture GIT_AUTHOR_EMAIL=capture@example.invalid \
-    GIT_COMMITTER_EMAIL=capture@example.invalid "STOW_VERSION=$STOW_VERSION"
+    GIT_COMMITTER_EMAIL=capture@example.invalid \
+    GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z \
+    "STOW_VERSION=$STOW_VERSION"
 }
 
 tsv=$out/capture.tsv
@@ -202,7 +223,14 @@ printf 'fixture' >"$pend_home/.overlay-state-test"
 printf 'source.generic="$HOME/dotfiles"\n' >"$pend_home/.config/envmaker/config"
 pend_env=()
 while IFS= read -r line; do pend_env+=("$line"); done < <(emit_env "$pend_home")
+# Parser diagnostics may contain raw bytes from the capture.
+exec 3>&2 2>&-
+die_fd=3
 interpreter=$(jq -r '.stow.interpreter' "$out/plan.first.json") || die 'cannot read the plan'
+module=$(jq -r '.stow.module' "$out/plan.first.json") || die 'cannot read the plan'
+exec 2>&3 3>&-
+die_fd=2
+[[ -x "$interpreter" && -f "$module" ]] || die 'cannot resolve recorded tool paths'
 set +e
 (cd -- "$cwd" && env -i "${pend_env[@]}" "$interpreter" \
   "$envmaker_dir/tests/overlay_state_driver.pl" apply before-stow) >/dev/null 2>"$out/driver.pending.stderr"
@@ -221,8 +249,10 @@ cap init "$home" --ext stdout init "$personal"
 env_args=()
 while IFS= read -r line; do env_args+=("$line"); done < <(emit_env "$home")
 tool_path=$(dirname -- "$(command -v jq)"):$(dirname -- "$(command -v git)"):/usr/bin:/bin
-(cd -- "$cwd" && env -i "${env_args[@]}" PATH="$tool_path" \
+{
+  (cd -- "$cwd" && env -i "${env_args[@]}" PATH="$tool_path" \
   bash "$onboard/mark_personal_includes.sh" --dir "$personal" --yes >/dev/null)
+} 2>"$root/marker.stderr" || die 'cannot mark personal includes'
 mkdir -p -- "$home/.config/envmaker"
 # shellcheck disable=SC2016 # the registry holds a literal $HOME
 printf 'source.generic="$HOME/dotfiles"\nsource.personal="$HOME/dotfiles-personal"\n' \
@@ -240,7 +270,6 @@ printf 'source.generic="$HOME/no-such-checkout"\n' >"$home/.config/envmaker/conf
 cap listdirs.missing "$home" --ext txt listdirs
 
 # The Stow probe, with the interpreter envmaker itself reports.
-module=$(jq -r '.stow.module' "$out/plan.first.json") || die 'cannot read the plan'
 probe() { # probe NAME VERSION
   local status
   set +e
@@ -256,18 +285,10 @@ probe() { # probe NAME VERSION
 probe probe.ok "$STOW_VERSION"
 probe probe.mismatch 9.9.9
 
-# Scrub: the disposable roots, then this machine's Perl and Stow module paths.
-scrub_files=()
-while IFS= read -r file; do scrub_files+=("$file"); done < <(find "$out" -type f ! -name capture.tsv)
-scrub=(-e "s#$root#@ROOT@#g" -e "s#$module#@STOW_MODULE@#g" -e "s#$interpreter#@PERL@#g"
-  -e "s#$envmaker_dir#@ENVMAKER@#g")
-for file in "${scrub_files[@]}" "$tsv"; do
-  sed "${scrub[@]}" -- "$file" >"$file.scrubbed"
-  mv -f -- "$file.scrubbed" "$file"
-done
-
 perl_version=$(perl -e 'print $^V') || die 'cannot read the Perl version'
-captured_at=$(date -u +%Y-%m-%dT%H:%MZ) || die 'cannot read the date'
+captured_at=$(date -u +%Y-%m-%dT00:00Z) || die 'cannot read the date'
 printf 'envmaker\t%s\nstow\t%s\nperl\t%s\ncaptured\t%s\n' "$envmaker_rev" "$STOW_VERSION" \
   "$perl_version" "$captured_at" >"$out/VERSIONS.tsv"
-printf 'Captured %s files into %s\n' "$(find "$out" -type f | wc -l | tr -d ' ')" "$out"
+publish_captures "$out" "$destination" "$root" "$module" "$interpreter" "$envmaker_dir" "$SCRIPT_DIR/current" ||
+  die 'cannot publish captures'
+printf 'Captured %s files into %s\n' "$(find "$destination" -type f | wc -l | tr -d ' ')" "$destination"

@@ -6,22 +6,21 @@ author expects them to print.
 
 | Item        | Value                                                                                 |
 | ----------- | ------------------------------------------------------------------------------------- |
-| Program     | envmaker, public `sasuw/envmaker` revision `90004deb4b9c328163bdcb2f0f6ceb25b4111d13` |
+| Program     | envmaker, public `sasuw/envmaker` revision `dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c` |
 | Stow        | 2.4.1 at `/opt/stow-2.4.1/bin/stow`, the version envmaker runs                        |
 | Perl        | v5.40.1 for the probe; envmaker used the interpreter named in `plan.*.json`           |
-| Captured    | 2026-12-09 on Linux                                                                   |
+| Captured    | 2026-12-10 on Linux (workstation hostname redacted)                                   |
 | Method      | `capture_onboard_fixtures.sh --envmaker DIR --out DIR` (this folder's parent)         |
-| Environment | `env -i`, disposable HOME and XDG roots, `PATH=/usr/bin:/bin`, `LC_ALL=C`             |
+| Environment | `env -i`, disposable HOME, XDG roots and TMPDIR, `PATH=/usr/bin:/bin`, `LC_ALL=C`     |
 
-The capture runs the real programs in a disposable HOME. Nothing outside the
-disposable root is read or written. Re-run the script to refresh the files for a
-new envmaker revision, put them into a new folder named after its short
-revision, and point `FIXTURES` in the test at it.
+The capture runs the real programs in a disposable HOME. The checkout, installed Stow and system tools are read-only inputs. The
+programs write only inside the disposable root. Re-run the script to refresh the files for a
+new envmaker revision, then replace the contents of `current/`. Update the
+release inventory if the set of files changes.
 
 ## Scrubbing
 
-Only four strings are rewritten, everywhere they occur, and everything else
-stays as the program printed it:
+The capture rewrites these paths wherever they occur:
 
 - The disposable root becomes `@ROOT@`. The test replaces it with its own
   fixture root when it replays a file.
@@ -29,8 +28,20 @@ stays as the program printed it:
 - The capturing machine's Stow module path becomes `@STOW_MODULE@`.
 - The capturing machine's envmaker checkout becomes `@ENVMAKER@`.
 
-The scrubbing keeps spacing, key order and structure, so the parsers see what
-they saw on the capturing machine. Generation and operation IDs are as printed.
+In `recover.pending.txt`, the boot ID in `parents_before_filesystem.boot_id`
+becomes `@BOOT_ID@`. Every nonempty UUID in
+`parents_before_filesystem.devices` becomes `@FS_UUID@`. Empty or absent
+filesystem context is preserved. The capture publishes files only after
+checking the recovery journal and scanning every file for UUID-shaped tokens.
+
+The scrubbing preserves spacing, key order, JSON types and relationships
+between IDs. Generation and operation IDs use numbered hexadecimal
+placeholders, including copies in link text and journal paths. PIDs,
+device/inode pairs, manifest digests and journal times use fixed synthetic
+values. Git uses a fixed commit date for the personal fixture repository.
+The capture date is UTC with a fixed time of midnight. Recaptures that
+match the committed payload and program versions retain its provenance and
+date.
 
 ## States
 

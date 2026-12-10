@@ -115,7 +115,10 @@ The setup asks at most four questions:
 | Stage 5                      | Set up a personal repository?                          | **no**  |
 
 `onboard.sh --yes` takes every default, so it skips stage 5.
-`onboard.sh --dry-run` shows what would happen.
+`onboard.sh --dry-run` previews what would happen when envmaker is available.
+On a fresh install it previews the envmaker clone and defers the later
+stages. Run `onboard.sh check` to get envmaker, then run
+`onboard.sh --dry-run` again to preview those stages.
 
 ### The stages
 
@@ -145,14 +148,17 @@ instead. Do not run plain `stow` to get around a refusal.
 <summary>Prefer to type the commands yourself?</summary>
 
 Install GNU Stow 2.4.1 under `/opt` as envmaker's
-[Stow prerequisite guide](https://github.com/sasuw/envmaker/blob/90004deb4b9c328163bdcb2f0f6ceb25b4111d13/docs/prerequisites.md)
-describes. Then clone envmaker and use a one-source stack:
+[Stow prerequisite guide](https://github.com/sasuw/envmaker/blob/dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c/docs/prerequisites.md)
+describes. Use the same envmaker commit as the onboarding scripts so the
+commands and linked guides match the installed version.
 
 ```bash
-git clone https://github.com/sasuw/envmaker "$HOME/envmaker"
-bash "$HOME/envmaker/envmaker.sh" --source generic="$HOME/dotfiles" plan
-bash "$HOME/envmaker/envmaker.sh" --source generic="$HOME/dotfiles" --dry-run execstow restow
-bash "$HOME/envmaker/envmaker.sh" --source generic="$HOME/dotfiles" execstow restow
+ENVMAKER_REV=dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c
+git clone --no-checkout https://github.com/sasuw/envmaker "$HOME/envmaker" &&
+  git -C "$HOME/envmaker" checkout --quiet --detach "$ENVMAKER_REV" &&
+  bash "$HOME/envmaker/envmaker.sh" --source generic="$HOME/dotfiles" plan &&
+  bash "$HOME/envmaker/envmaker.sh" --source generic="$HOME/dotfiles" --dry-run execstow restow &&
+  bash "$HOME/envmaker/envmaker.sh" --source generic="$HOME/dotfiles" execstow restow
 ```
 
 `plan` shows which file each link will point to. The preview checks
@@ -399,8 +405,8 @@ point nowhere until it is back. Recovery refuses to touch files that someone
 replaced and refuses while a recorded process is still running. Do not delete
 envmaker's journal, state or lock files, and do not rerun a failed operation
 blindly. envmaker's
-[state and recovery reference](https://github.com/sasuw/envmaker/blob/90004deb4b9c328163bdcb2f0f6ceb25b4111d13/docs/overlay_state.md)
-and [migration guide](https://github.com/sasuw/envmaker/blob/90004deb4b9c328163bdcb2f0f6ceb25b4111d13/docs/migrate_overlay.md)
+[state and recovery reference](https://github.com/sasuw/envmaker/blob/dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c/docs/overlay_state.md)
+and [migration guide](https://github.com/sasuw/envmaker/blob/dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c/docs/migrate_overlay.md)
 have the details.
 
 ## Checks and license

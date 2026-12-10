@@ -12,7 +12,7 @@ Usage: $ONBOARD_NAME [-y|--yes] [-n|--dry-run] [--status] [-h|--help]
 
 Stage 1 of 5. Checks that the needed tools exist and that envmaker is
 checked out at \$ENVMAKER_DIR (default ~/envmaker). If envmaker is missing,
-it offers to clone $ENVMAKER_URL there.
+it offers to clone $ENVMAKER_URL there and check out $ENVMAKER_REV.
 It installs no packages: it prints one command for you instead.
 
 Options:
@@ -89,7 +89,7 @@ legacy_registry() { registry_read; [ "$REG_LEGACY" = 1 ]; }
 if [ "$ONBOARD_STATUS" = 1 ]; then
   for tool in $CORE; do check_tool "$tool" 1; done
   [ -z "$MISSING" ] || { say "missing:$MISSING"; exit 1; }
-  [ -f "$ENVMAKER_DIR/envmaker.sh" ] || { say "envmaker not cloned at $ENVMAKER_DIR"; exit 1; }
+  require_envmaker 2>&1
   legacy_registry && { say 'envmaker config uses the old dotfiles_dir mode'; exit 1; }
   say 'tools and envmaker are in place'
   exit 0
@@ -106,16 +106,20 @@ if [ -n "$MISSING" ]; then
   die 'install the missing tools, then run this stage again.'
 fi
 
-if [ -f "$ENVMAKER_DIR/envmaker.sh" ]; then
+if [ -e "$ENVMAKER_DIR" ] || [ -L "$ENVMAKER_DIR" ]; then
+  require_envmaker
   ok "envmaker  ($ENVMAKER_DIR)"
 else
   todo "envmaker  (not found at $ENVMAKER_DIR)"
   if confirm "Clone $ENVMAKER_URL to $ENVMAKER_DIR?"; then
     if [ "$ONBOARD_DRY" = 1 ]; then
-      say "  would run: git clone $ENVMAKER_URL $ENVMAKER_DIR"
+      printf '  would run: git clone --quiet --no-checkout -- %q %q\n' "$ENVMAKER_URL" "$ENVMAKER_DIR"
+      printf '  would run: git -C %q checkout --quiet --detach %s\n' "$ENVMAKER_DIR" "$ENVMAKER_REV"
     else
-      git clone --quiet -- "$ENVMAKER_URL" "$ENVMAKER_DIR" || die 'git clone failed.'
-      [ -f "$ENVMAKER_DIR/envmaker.sh" ] || die "$ENVMAKER_DIR has no envmaker.sh."
+      git clone --quiet --no-checkout -- "$ENVMAKER_URL" "$ENVMAKER_DIR" || die 'git clone failed.'
+      git -C "$ENVMAKER_DIR" checkout --quiet --detach "$ENVMAKER_REV" ||
+        die "cannot check out envmaker revision $ENVMAKER_REV at $ENVMAKER_DIR."
+      require_envmaker
       ok "envmaker cloned to $ENVMAKER_DIR"
     fi
   else

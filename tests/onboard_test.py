@@ -3,7 +3,7 @@
 
 Every run gets its own HOME, XDG directories and Git configuration inside the
 fixture. envmaker and the Stow probe are replaced by small fakes that replay
-output captured from the real programs (tests/fixtures/onboard/90004deb, with
+output captured from the real programs (tests/fixtures/onboard/current, with
 PROVENANCE.md and the capture script), so the suite needs no Stow, no network
 and no real envmaker. The scripts' own logic runs for real: option handling,
 questions, summaries, the registry file, Git in the personal repository, and
@@ -18,6 +18,8 @@ Stow 2.4.1 in a disposable HOME. They need ONBOARD_REAL_ENVMAKER=DIR and
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -26,7 +28,8 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 ONBOARD = next((p for p in (ROOT / 'export/public/onboard', ROOT / 'onboard') if p.is_dir()),
                ROOT / 'onboard')
-FIXTURES = ROOT / 'tests/fixtures/onboard/90004deb'
+FIXTURES = ROOT / 'tests/fixtures/onboard/current'
+PIN_ASSIGNMENT = re.compile(r'^readonly ENVMAKER_REV=([0-9a-f]{40})$', re.MULTILINE)
 STAGES = ['01_check_requirements.sh', '02_install_stow.sh', '03_preview.sh', '04_apply.sh',
           '05_add_personal.sh', 'mark_personal_includes.sh', 'onboard.sh']
 # Adjacent literals preserve the registry field while avoiding a bare-name export collision.
@@ -128,6 +131,31 @@ TOOLS = ('bash env dirname basename head tail sed cut tr mktemp grep mkdir rm ca
          'cmp ls true false').split()
 
 
+class EnvmakerPinTests(unittest.TestCase):
+    def assert_readme_pin(self, readme, revision):
+        links = re.findall(r'https://github\.com/sasuw/envmaker/blob/([^/\s)]+)/', readme)
+        self.assertEqual(links, [revision] * 3)
+        assignments = re.findall(r'^ENVMAKER_REV=([0-9a-f]{40})$', readme, re.MULTILINE)
+        self.assertEqual(assignments, [revision])
+        checkouts = [shlex.split(line) for line in readme.splitlines()
+                     if line.lstrip().startswith('git -C "$HOME/envmaker" checkout ')]
+        self.assertEqual(checkouts, [['git', '-C', '$HOME/envmaker', 'checkout',
+                                      '--quiet', '--detach', '$ENVMAKER_REV', '&&']])
+
+    def test_readme_uses_the_onboarding_pin(self):
+        revisions = PIN_ASSIGNMENT.findall((ONBOARD / 'lib/onboard_lib.sh').read_text())
+        self.assertEqual(len(revisions), 1)
+        revision = revisions[0]
+        readme = (ONBOARD.parent / 'README.md').read_text()
+        self.assert_readme_pin(readme, revision)
+        other = '0' * 40
+        for token, replacement in ((f'/blob/{revision}/', f'/blob/{other}/'),
+                                   (f'ENVMAKER_REV={revision}', f'ENVMAKER_REV={other}'),
+                                   ('"$ENVMAKER_REV"', f'"{other}"')):
+            with self.subTest(token=token), self.assertRaises(AssertionError):
+                self.assert_readme_pin(readme.replace(token, replacement, 1), revision)
+
+
 class OnboardTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix='dotfiles-onboard-test-')).resolve()
@@ -143,7 +171,6 @@ class OnboardTests(unittest.TestCase):
         self.xdg_config = self.home / '.config'
         self.registry = self.xdg_config / 'envmaker/config'
         self.generic = self.home / 'dotfiles'
-        self.make_generic(self.generic)
         self.stow_root = self.opt / 'stow-2.4.1'
         self.env = {
             'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
@@ -162,6 +189,11 @@ class OnboardTests(unittest.TestCase):
             'FAKE_FIXTURES': str(FIXTURES),
             'FAKE_ROOT': str(self.root),
         }
+        self.git(self.envmaker, '-c', 'init.defaultBranch=main', 'init', '-q')
+        self.git(self.envmaker, 'add', '.')
+        self.git(self.envmaker, 'commit', '-qm', 'Fixture envmaker')
+        self.envmaker_rev = self.git(self.envmaker, 'rev-parse', 'HEAD').strip()
+        self.make_generic(self.generic)
 
     # -- fixtures ---------------------------------------------------------
 
@@ -174,6 +206,13 @@ class OnboardTests(unittest.TestCase):
     def make_generic(self, repo):
         """A tiny generic checkout that carries the onboarding scripts."""
         shutil.copytree(ONBOARD, repo / 'onboard')
+        lib = repo / 'onboard/lib/onboard_lib.sh'
+        # Pin the disposable copy to the synthetic Git commit. The real-program
+        # cases and README checks use the shipped pin without substitutions.
+        lib_contents, replacements = PIN_ASSIGNMENT.subn(
+            f'readonly ENVMAKER_REV={self.envmaker_rev}', lib.read_text())
+        self.assertEqual(replacements, 1)
+        lib.write_text(lib_contents)
         self.write(repo / 'common/zsh/.zshrc', '# zshrc\n')
         self.write(repo / 'parts/.gitkeep', '')
 
@@ -250,6 +289,8 @@ class OnboardTests(unittest.TestCase):
         for name in (*STAGES, 'lib/onboard_lib.sh'):
             with self.subTest(script=name):
                 subprocess.run(['bash', '-n', str(ONBOARD / name)], check=True)
+        with self.subTest(case='fresh install: dry run defers later stages'):
+            self.fresh_dry_run_defers_before_later_stage_probes()
 
     # -- stage 1 ----------------------------------------------------------
 
@@ -258,6 +299,11 @@ class OnboardTests(unittest.TestCase):
         self.assertIn('ok       git', result.stdout)
         self.assertIn('Stage 1 done.', result.stdout)
         self.assertEqual(self.ok('01_check_requirements.sh', '--status').returncode, 0)
+
+    def test_check_accepts_a_linked_worktree_at_the_pin(self):
+        worktree = self.root / 'linked-envmaker'
+        self.git(self.envmaker, 'worktree', 'add', '--detach', str(worktree), self.envmaker_rev)
+        self.ok('01_check_requirements.sh', '--status', env={'ENVMAKER_DIR': str(worktree)})
 
     def test_check_names_a_missing_tool_and_installs_nothing(self):
         tools = self.tool_dir('jq')
@@ -268,23 +314,90 @@ class OnboardTests(unittest.TestCase):
         self.assertIn('missing: jq', status.stdout)
 
     def test_check_clones_envmaker_only_when_asked(self):
-        remote = self.root / 'envmaker-remote'
-        self.write(remote / 'envmaker.sh', '#!/bin/sh\n', 0o755)
-        for args in (['-c', 'init.defaultBranch=main', 'init', '-q'],):
-            subprocess.run(['git', *args, str(remote)], env=self.env, check=True)
-        subprocess.run(['git', '-C', str(remote), 'add', '.'], env=self.env, check=True)
-        subprocess.run(['git', '-C', str(remote), 'commit', '-qm', 'x'], env=self.env, check=True)
+        # The local remote's default branch has advanced past the pinned commit.
+        self.git(self.envmaker, 'commit', '--allow-empty', '-qm', 'Newer envmaker')
         target = self.root / 'clone-target'
-        env = {'ENVMAKER_DIR': str(target), 'ENVMAKER_URL': str(remote)}
+        env = {'ENVMAKER_DIR': str(target), 'ENVMAKER_URL': str(self.envmaker)}
         # No terminal and no --yes: the question stops the stage, nothing is cloned.
         result = self.fails('01_check_requirements.sh', env=env)
         self.assertIn('needs your answer', result.stderr)
         self.assertFalse(target.exists())
         result = self.ok('01_check_requirements.sh', '--dry-run', '--yes', env=env)
         self.assertIn('would run: git clone', result.stdout)
+        self.assertIn(f'would run: git -C {target} checkout --quiet --detach {self.envmaker_rev}',
+                      result.stdout)
         self.assertFalse(target.exists())
         self.ok('01_check_requirements.sh', '--yes', env=env)
         self.assertTrue((target / 'envmaker.sh').is_file())
+        self.assertEqual(self.git(target, 'rev-parse', 'HEAD').strip(), self.envmaker_rev)
+        self.assertEqual(self.git(target, 'rev-parse', '--abbrev-ref', 'HEAD').strip(),
+                         'HEAD')
+        self.ok('01_check_requirements.sh', '--status', env=env)
+
+    def test_a_wrong_envmaker_revision_stops_the_stages_and_driver(self):
+        self.install_stow()
+        self.git(self.envmaker, 'commit', '--allow-empty', '-qm', 'Wrong envmaker')
+        actual = self.git(self.envmaker, 'rev-parse', 'HEAD').strip()
+        self.write(self.envmaker / 'untracked', 'keep me')
+        before = self.git(self.envmaker, 'status', '--porcelain', '--branch')
+        paths = (
+            ('01_check_requirements.sh', '--yes'),
+            ('01_check_requirements.sh', '--status'),
+            ('02_install_stow.sh', '--yes'),
+            ('02_install_stow.sh', '--status'),
+            ('03_preview.sh',),
+            ('04_apply.sh', '--yes'),
+            ('04_apply.sh', '--status'),
+            ('05_add_personal.sh', '--yes'),
+            ('onboard.sh', '--yes'),
+        )
+        for script, *args in paths:
+            with self.subTest(script=script, args=args):
+                result = self.fails(script, *args, env={'ENVMAKER_REV': actual})
+                diagnostic = result.stdout + result.stderr
+                self.assertIn(f'expected HEAD {self.envmaker_rev}', diagnostic)
+                self.assertIn(f'found {actual}', diagnostic)
+                if script == 'onboard.sh':
+                    self.assertIn('Stopped in stage 1', result.stdout)
+        status = self.ok('onboard.sh', 'status')
+        self.assertIn(f'1  todo  01_check_requirements.sh: envmaker', status.stdout)
+        self.assertEqual(self.git(self.envmaker, 'rev-parse', 'HEAD').strip(), actual)
+        self.assertEqual(self.git(self.envmaker, 'status', '--porcelain', '--branch'), before)
+        self.assertEqual((self.envmaker / 'untracked').read_text(), 'keep me')
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.registry.exists())
+
+    def test_an_occupied_path_must_have_its_own_resolvable_head(self):
+        nested = self.envmaker / 'not-a-checkout'
+        self.write(nested / 'envmaker.sh', '#!/bin/sh\n')
+        self.write(self.root / 'file', '')
+        (self.root / 'dangling').symlink_to(self.root / 'missing')
+        unborn = self.root / 'unborn'
+        unborn.mkdir()
+        self.git(unborn, 'init', '-q')
+        for target in (nested, self.root / 'file', self.root / 'dangling', unborn):
+            for flag in ('--yes', '--status'):
+                with self.subTest(target=target.name, flag=flag):
+                    result = self.fails('01_check_requirements.sh', flag, env={
+                        'ENVMAKER_DIR': str(target), 'GIT_DIR': str(self.envmaker / '.git'),
+                    })
+                    self.assertIn(f'cannot resolve envmaker HEAD at {target}',
+                                  result.stderr + result.stdout)
+                    self.assertNotIn('Clone ', result.stdout)
+
+    def test_a_clone_without_the_pin_stops_on_checkout_failure(self):
+        remote = self.root / 'unrelated-remote'
+        self.write(remote / 'envmaker.sh', '#!/bin/sh\n')
+        self.git(remote, 'init', '-q')
+        self.git(remote, 'add', '.')
+        self.git(remote, 'commit', '-qm', 'Unrelated envmaker')
+        target = self.root / 'clone-target'
+        env = {'ENVMAKER_DIR': str(target), 'ENVMAKER_URL': str(remote)}
+        result = self.fails('onboard.sh', '--yes', env=env)
+        self.assertIn(f'cannot check out envmaker revision {self.envmaker_rev}', result.stderr)
+        self.assertIn('Stopped in stage 1', result.stdout)
+        self.assertFalse((target / 'envmaker.sh').exists())
+        self.assertEqual(self.calls(), [])
 
     def test_check_refuses_the_old_single_repository_config(self):
         self.register('dotfiles_dir="$HOME/dotfiles"')
@@ -704,7 +817,66 @@ class OnboardTests(unittest.TestCase):
 
     # -- the whole run ----------------------------------------------------
 
+    def fresh_dry_run_defers_before_later_stage_probes(self):
+        for flag in ('-n', '--dry-run'):
+            for override in ('', str(self.root / 'absent-envmaker')):
+                with self.subTest(flag=flag, override=override):
+                    target = Path(override) if override else self.home / 'envmaker'
+                    marker = self.root / 'later-stage-probed'
+                    for name in ('02_install_stow.sh', '04_apply.sh', '05_add_personal.sh'):
+                        self.write(self.generic / 'onboard' / name,
+                                   f'#!/usr/bin/env bash\nprintf probed > {shlex.quote(str(marker))}\n'
+                                   'exit 99\n', 0o755)
+                    result = self.ok('onboard.sh', flag, '--yes',
+                                     env={'ENVMAKER_DIR': override})
+                    self.assertIn('would run: git clone', result.stdout)
+                    self.assertIn(f'{LOCATION_FIELD} --quiet --detach {self.envmaker_rev}', result.stdout)
+                    self.assertIn('Later stages are deferred', result.stdout)
+                    self.assertIn('onboard.sh check', result.stdout)
+                    self.assertIn('onboard.sh --dry-run', result.stdout)
+                    self.assertFalse(marker.exists())
+                    self.assertFalse(target.exists())
+                    self.assertFalse(self.stow_root.exists())
+                    self.assertFalse(self.registry.exists())
+                    self.assertFalse((self.home / '.local').exists())
+                    self.assertFalse((self.home / '.zshrc').exists())
+                    self.assertEqual(self.calls(), [])
+
+    def fresh_dry_run_keeps_stage_one_errors(self):
+        absent = str(self.root / 'absent-envmaker')
+        result = self.fails('onboard.sh', '-n', '--yes', tools=self.tool_dir('j' 'q'),
+                            env={'ENVMAKER_DIR': absent})
+        self.assertIn('MISSING  j' 'q', result.stdout)
+        self.assertIn('Stopped in stage 1', result.stdout)
+        dangling = self.root / 'dangling'
+        dangling.symlink_to(self.root / 'missing')
+        result = self.fails('onboard.sh', '--dry-run', '--yes',
+                            env={'ENVMAKER_DIR': str(dangling)})
+        self.assertIn('Stopped in stage 1', result.stdout)
+        self.assertNotIn('Later stages are deferred', result.stdout)
+        result = self.fails('onboard.sh', '--dry-run', env={'ENVMAKER_DIR': absent})
+        self.assertIn('needs your answer', result.stderr)
+
+    def fresh_status_and_explicit_stages_keep_their_prerequisites(self):
+        env = {'ENVMAKER_DIR': str(self.root / 'absent-envmaker')}
+        result = self.ok('onboard.sh', 'status', env=env)
+        for stage in (1, 2, 4, 5):
+            self.assertRegex(result.stdout, rf'{stage}\s+todo')
+        for name, args in (('onboard.sh', ('--dry-run', 'stow')),
+                           ('onboard.sh', ('-n', '2')),
+                           ('02_install_stow.sh', ('--dry-run',))):
+            with self.subTest(name=name, args=args):
+                result = self.fails(name, *args, env=env)
+                self.assertIn('no envmaker at', result.stderr)
+                self.assertNotIn('Later stages are deferred', result.stdout)
+
     def test_onboard_status_and_unknown_stage(self):
+        # Fresh-install cases first, each labelled: a failure names its case
+        # and does not hide the checks after it.
+        with self.subTest(case='fresh install: status and explicit stages'):
+            self.fresh_status_and_explicit_stages_keep_their_prerequisites()
+        with self.subTest(case='fresh install: stage 1 errors still stop'):
+            self.fresh_dry_run_keeps_stage_one_errors()
         result = self.ok('onboard.sh', 'status')
         self.assertRegex(result.stdout, r'1\s+done')
         self.assertRegex(result.stdout, r'2\s+todo')
@@ -731,6 +903,9 @@ class OnboardTests(unittest.TestCase):
         self.install_stow()
         result = self.ok('onboard.sh', '--dry-run')
         self.assertIn('Dry run: nothing was changed.', result.stdout)
+        self.assertIn('Stage 2: done', result.stdout)
+        self.assertTrue(any('plan' in call for call in self.calls()))
+        self.assertTrue(any('--dry-run execstow' in call for call in self.calls()))
         self.assertNotIn('All set', result.stdout)
         self.assertEqual(self.recorded(), 'initial')
 
@@ -755,6 +930,116 @@ class OnboardTests(unittest.TestCase):
 class FixtureTests(unittest.TestCase):
     """The captures are what PROVENANCE.md says they are."""
 
+    UUID = re.compile(rb'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
+    RECOVERY = 'recover.pending.txt'
+    # Invented values for exercising the scrubber and detecting leaks.
+    BOOT = b'00000000-0000-4000-8000-000000000001'
+    DEVICE = b'00000000-0000-4000-8000-000000000002'
+    SCRUBBED = (b' {\n  "parents_before" : {"":"1:1001"},\n'
+                b'  "parents_before_filesystem" : {"devices":{"1":"@FS_UUID@", "2":"@FS_UUID@"},'
+                b' "boot_id" : "@BOOT_ID@"}\n}\n')
+
+    def assert_recovery_is_scrubbed(self, contents):
+        try:
+            journal = json.loads(contents)
+        except (ValueError, RecursionError):
+            raise self.failureException(f'{self.RECOVERY}: malformed recovery JSON') from None
+        self.assertTrue(isinstance(journal, dict), f'{self.RECOVERY}: expected a JSON object')
+        context = journal.get('parents_before_filesystem')
+        field = f'{self.RECOVERY}: parents_before_filesystem'
+        self.assertTrue(isinstance(context, dict), field)
+        self.assertTrue(context.get('boot_id') == '@BOOT_ID@', f'{field}.boot_id')
+        devices = context.get('devices')
+        self.assertTrue(isinstance(devices, dict) and bool(devices), f'{field}.devices')
+        self.assertTrue(all(value in ('', None, '@FS_UUID@') for value in devices.values()),
+                        f'{field}.devices value')
+        self.assertTrue('@FS_UUID@' in devices.values(), f'{field}.devices missing placeholder')
+
+    def check_pinned_fixtures_are_scrubbed(self):
+        self.assert_recovery_is_scrubbed((FIXTURES / self.RECOVERY).read_bytes())
+        for path in FIXTURES.rglob('*'):
+            if path.is_file():
+                self.assertFalse(bool(self.UUID.search(path.read_bytes())),
+                                 f'{path.relative_to(FIXTURES)}: UUID-shaped token')
+
+    def check_recovery_guard_rejects_unscrubbed_or_malformed_json(self):
+        cases = (
+            ('boot_id', self.SCRUBBED.replace(b'@BOOT_ID@', self.BOOT)),
+            ('devices value', self.SCRUBBED.replace(b'"2":"@FS_UUID@"', b'"8":"' + self.DEVICE + b'"')),
+            ('malformed recovery JSON', self.SCRUBBED[:-3] + self.BOOT),
+        )
+        for field, contents in cases:
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(self.failureException, field) as result:
+                    self.assert_recovery_is_scrubbed(contents)
+                self.assertFalse(bool(self.UUID.search(str(result.exception).encode())),
+                                 'fixture check diagnostic leaked a UUID-shaped token')
+
+    def publish_example(self, staged, destination):
+        script = FIXTURES.parent / 'capture_onboard_fixtures.sh'
+        return subprocess.run(
+            ['bash', '-c', 'source "$1" && publish_captures "$2" "$3" /example/root',
+             'capture-fixture', str(script), str(staged), str(destination)],
+            env={'PATH': os.environ.get('PATH', os.defpath), 'LC_ALL': 'C'},
+            input=b'', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+
+    def check_capture_scrubs_staged_files(self):
+        contents = (self.SCRUBBED.replace(b'@BOOT_ID@', self.BOOT)
+                .replace(b'"1:1001"', b'"7:11"')
+                .replace(b'"1":"@FS_UUID@"', b'"7":"' + self.BOOT + b'"')
+                .replace(b'"2":"@FS_UUID@"', b'"8":"' + self.DEVICE + b'"'))
+        with tempfile.TemporaryDirectory() as directory:
+            staged = Path(directory) / 'staged'
+            staged.mkdir()
+            (staged / 'recover.pending.rc').write_bytes(b'0\n')
+            (staged / 'probe.stderr').write_bytes(b'/example/root/probe\n')
+            cases = (
+                ('two devices', contents, self.SCRUBBED),
+                ('absent context', b'{"parents_before":{}}\n', None),
+                ('null context', b'{"parents_before":{},"parents_before_filesystem":null}\n', None),
+                ('empty context', b'{"parents_before":{},"parents_before_filesystem":{}}\n', None),
+                ('empty map', b'{"parents_before":{},"parents_before_filesystem":{"devices":{}}}\n', None),
+                ('empty values', b'{"parents_before":{},"parents_before_filesystem":'
+                                 b'{"boot_id":"","devices":{"1":"","2":null}}}\n', None),
+            )
+            for label, recovery, expected in cases:
+                with self.subTest(case=label):
+                    destination = Path(directory) / label
+                    (staged / self.RECOVERY).write_bytes(recovery)
+                    result = self.publish_example(staged, destination)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertTrue((destination / self.RECOVERY).read_bytes() == (expected or recovery),
+                                    f'{self.RECOVERY}: published bytes differ')
+                    self.assertEqual((destination / 'probe.stderr').read_bytes(), b'@ROOT@/probe\n')
+
+    def check_capture_refuses_invalid_streams_before_creating_destination(self):
+        raw = self.SCRUBBED.replace(b'@BOOT_ID@', self.BOOT).replace(b'@FS_UUID@', self.DEVICE)
+        cases = (
+            ('missing', None, b'', b'missing successful recovery capture'),
+            ('malformed', raw[:-3], b'', b'malformed recovery JSON'),
+            ('bad boot', raw.replace(self.BOOT, b'unexpected-id'), b'', b'boot_id'),
+            ('bad second device', raw.replace(b'"2":"' + self.DEVICE + b'"', b'"2":[]'),
+             b'', b'devices value'),
+            ('other recovery field', raw[:-2] + b', "other":"' + self.BOOT + b'"}\n',
+             b'', b'UUID-shaped token remains'),
+            ('other stream', raw, self.DEVICE, b'UUID-shaped token remains'),
+        )
+        for label, recovery, stderr, diagnostic in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                staged = Path(directory) / 'staged'
+                staged.mkdir()
+                (staged / 'recover.pending.rc').write_bytes(b'0\n')
+                if recovery is not None:
+                    (staged / self.RECOVERY).write_bytes(recovery)
+                (staged / 'probe.stderr').write_bytes(stderr)
+                destination = Path(directory) / 'out'
+                result = self.publish_example(staged, destination)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(destination.exists())
+                self.assertFalse(bool(self.UUID.search(result.stdout + result.stderr)),
+                                 'capture diagnostic leaked a UUID-shaped token')
+                self.assertTrue(diagnostic in result.stderr, 'missing failure diagnostic')
+
     def test_every_capture_lists_its_command_and_status(self):
         rows = [line.split('\t') for line in (FIXTURES / 'capture.tsv').read_text().splitlines()[1:]]
         self.assertGreaterEqual(len(rows), 20)
@@ -771,6 +1056,15 @@ class FixtureTests(unittest.TestCase):
                 self.assertNotRegex(text, r'(?<![\w.@-])/home/')
                 self.assertNotIn('linuxbrew', text)
                 self.assertNotRegex(text, r'/tmp/onboard-capture')
+
+        for check in (
+            self.check_pinned_fixtures_are_scrubbed,
+            self.check_recovery_guard_rejects_unscrubbed_or_malformed_json,
+            self.check_capture_scrubs_staged_files,
+            self.check_capture_refuses_invalid_streams_before_creating_destination,
+        ):
+            with self.subTest(check=check.__name__):
+                check()
 
     def test_a_moved_file_differs_only_in_its_source_entry(self):
         # What the plan and `ls` say about the same target after the file moved

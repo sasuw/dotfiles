@@ -30,7 +30,7 @@ EOF
 onboard_parse "$@"
 
 if [ "$ONBOARD_STATUS" = 1 ]; then
-  [ -f "$ENVMAKER_DIR/envmaker.sh" ] || { say 'envmaker is not cloned'; exit 1; }
+  require_envmaker 2>&1
   stack_load 2>/dev/null || { say 'envmaker cannot plan the links yet'; exit 1; }
   if [ "$PLAN_PENDING" = true ]; then
     say 'an earlier apply was interrupted'
