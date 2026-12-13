@@ -13,7 +13,8 @@ Usage: $ONBOARD_NAME [--dir DIR] [-y|--yes] [-n|--dry-run] [--status] [-h|--help
 Stage 5 of 5, optional. Adds a second, private repository (default
 $PERSONAL_DIR) on top of this one. A file that exists in both is taken from
 your personal copy, so you can change anything without losing updates to
-the rest. The script:
+the rest. This onboarding registers the public generic and personal
+source IDs. The script:
 
   1. creates the Git repository with envmaker (local only; no remote)
   2. registers it after this repository in envmaker's config,

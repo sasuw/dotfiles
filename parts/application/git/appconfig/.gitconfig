@@ -26,6 +26,8 @@
 	connectTimeout = 10
 	postBuffer = 524288000
 [include]
+	path = ~/.gitconfig-personal
+	path = ~/.gitconfig-site
 	path = ~/.gitconfig-private
 	path = ~/.gitconfig-company
 	path = ~/.gitconfig-projects

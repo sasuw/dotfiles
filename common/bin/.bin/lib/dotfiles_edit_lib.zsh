@@ -9,8 +9,8 @@
 #
 # Without --layer-root, --source or --file, select uses the source that
 # writer.default_source names in the registry. It then classifies the final
-# file (dotfiles_edit_classify) and refuses an exported or unclassified file
-# unless the destination was explicit and --public was given.
+# file (dotfiles_edit_classify) and requires an explicit destination and
+# --public for anything outside the private layer.
 #
 # Source registry: ${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config,
 # read as data with the contract of dft_load_registry and dft_add_source in
@@ -443,9 +443,11 @@ dotfiles_edit_default_source() {
 dotfiles_edit_public_marker='.dotfiles-public-export'
 # The export inventory, relative to the root of the checkout that holds it.
 dotfiles_edit_inventory='docs/plans/public_release_inventory.json'
+# The splitter tracks this file at the root of each shared checkout.
+dotfiles_edit_split_provenance='docs/plans/layer_split_provenance.json'
 
 # dotfiles_edit_classify FILE
-# Sets REPLY to exported, private or unclassified for the canonical FILE, and
+# Sets REPLY to exported, shared, private or unclassified for FILE, and
 # dotfiles_edit_class_basis to the metadata that decided it:
 #   1. The public-export marker in the directory of FILE or in any directory
 #      above it, up to /, makes FILE exported. A marker wins over every
@@ -455,8 +457,10 @@ dotfiles_edit_inventory='docs/plans/public_release_inventory.json'
 #      reports when git is installed. Without one, FILE is unclassified.
 #   3. Only the export inventory at the root of that checkout counts. Its
 #      exact files row for the path of FILE relative to that root decides:
-#      layer generic is exported, personal and excluded are private, no row
-#      is unclassified. An inventory elsewhere in the checkout is ignored.
+#      layer generic is exported. A tracked split provenance file marks all
+#      other files in the checkout as shared. Otherwise stack.layer decides
+#      on four-layer rows; legacy personal and excluded rows are private.
+#      Without a row or tracked provenance, FILE is unclassified.
 #   4. A private FILE with more than one hard link is unclassified: its
 #      other names may be exported, and they cannot be found.
 # An inventory that cannot be read, is no regular file, or has a malformed
@@ -465,6 +469,7 @@ dotfiles_edit_classify() {
   emulate -L zsh
   zmodload -F zsh/stat b:zstat 2>/dev/null || die 'the zsh/stat module is required'
   local file="$1" dir="${1:h}" base marker inventory relative answer root='' git_root
+  local provenance split=false
   local -A info
   typeset -g dotfiles_edit_class_basis=''
   while :; do
@@ -493,7 +498,22 @@ dotfiles_edit_classify() {
     fi
   fi
   inventory="${root%/}/$dotfiles_edit_inventory"
+  provenance="${root%/}/$dotfiles_edit_split_provenance"
+  if [[ -e "$provenance" || -L "$provenance" ]]; then
+    (( $+commands[git] )) || die "cannot classify $file: git is required to check $provenance"
+    if command git --no-optional-locks -C "$root" --literal-pathspecs ls-files \
+      --error-unmatch -- "$dotfiles_edit_split_provenance" >/dev/null 2>&1; then
+      split=true
+    elif (( $? != 1 )); then
+      die "cannot classify $file: cannot check whether $provenance is tracked"
+    fi
+  fi
   if [[ ! -e "$inventory" && ! -L "$inventory" ]]; then
+    if [[ "$split" == true ]]; then
+      dotfiles_edit_class_basis="tracked split provenance $provenance"
+      REPLY=shared
+      return 0
+    fi
     dotfiles_edit_class_basis="its checkout $root has no $dotfiles_edit_inventory, and no $dotfiles_edit_public_marker marker covers it"
     return 0
   fi
@@ -502,17 +522,26 @@ dotfiles_edit_classify() {
   (( $+commands[jq] )) \
     || die "cannot classify $file: jq is required to read $inventory"
   relative="${file#"${root%/}/"}"
-  answer="$(command jq -r --arg p "$relative" '
+  answer="$(command jq -r --arg p "$relative" --argjson split "$split" '
     if (.files | type) != "array" then "invalid"
-    else [.files[] | select(type == "object" and .source == $p) | .layer]
-      | if length == 0 then "unclassified"
-        elif length > 1 then "repeated"
-        elif .[0] == "generic" then "exported"
-        elif .[0] == "personal" or .[0] == "excluded" then "private"
+    else [.files[] | select(type == "object" and .source == $p)]
+      | if length > 1 then "repeated"
+        elif .[0].layer == "generic" then "exported"
+        elif $split then "shared"
+        elif length == 0 then "unclassified"
+        elif .[0].layer == "personal" or .[0].layer == "excluded" then
+          .[0].stack | if type != "object" or .layer == "private" then "private"
+          else "shared" end
         else "invalid" end
     end' "$inventory" </dev/null 2>/dev/null)" \
     || die "cannot classify $file: $inventory is not valid JSON"
   case "$answer" in
+    shared)
+      if [[ "$split" == true ]]; then
+        dotfiles_edit_class_basis="tracked split provenance $provenance"
+      else
+        dotfiles_edit_class_basis="$inventory classifies $relative as shared"
+      fi ;;
     exported|private)
       dotfiles_edit_class_basis="$inventory classifies $relative as $answer" ;;
     unclassified)
@@ -557,11 +586,11 @@ dotfiles_edit_path_identity() {
 # dotfiles_edit_guard IMPLICIT PUBLIC
 # Records the identity of the selected file and of every directory above it,
 # and its class, then enforces the public guard: a private file is always
-# allowed; an exported or unclassified one needs an explicit destination
+# allowed; any other file needs an explicit destination
 # (IMPLICIT 0) and --public.
 dotfiles_edit_guard() {
   emulate -L zsh
-  local implicit="$1" public="$2" file="$dotfiles_edit_file"
+  local implicit="$1" public="$2" file="$dotfiles_edit_file" refusal guidance=''
   dotfiles_edit_identity_of "$file" || die "file not found: $file"
   typeset -g dotfiles_edit_selected="$file" dotfiles_edit_identity="$REPLY"
   dotfiles_edit_path_identity "$file" || die "file not found: $file"
@@ -570,17 +599,22 @@ dotfiles_edit_guard() {
   typeset -g dotfiles_edit_class="$REPLY"
   case "$dotfiles_edit_class" in
     private) return 0 ;;
-    exported)
-      (( ! implicit )) \
-        || die "the default destination is exported to the public repository: $file ($dotfiles_edit_class_basis); name it with --layer-root, --source or --file and add --public to write there"
-      (( public )) \
-        || die "$file is exported to the public repository ($dotfiles_edit_class_basis); add --public to write there" ;;
-    *)
-      (( ! implicit )) \
-        || die "the default destination is not known to be private: $file ($dotfiles_edit_class_basis); name it with --layer-root, --source or --file and add --public to write there"
-      (( public )) \
-        || die "cannot tell whether $file is published ($dotfiles_edit_class_basis); add --public to write there" ;;
+    exported) refusal='is exported to the public repository' ;;
+    shared) refusal='is in a shared layer' ;;
+    *) refusal='is not known to be private' ;;
   esac
+  if (( implicit )); then
+    if [[ "$dotfiles_edit_class" == shared ]] ||
+       (( dotfiles_edit_registry_ids[(Ie)private] || dotfiles_edit_registry_ids[(Ie)site] )); then
+      guidance=' Set writer.default_source=private on a four-layer stack.'
+    fi
+    die "the default destination $refusal: $file ($dotfiles_edit_class_basis); name it with --layer-root, --source or --file and add --public to write there.$guidance"
+  fi
+  (( public )) && return 0
+  if [[ "$dotfiles_edit_class" == unclassified ]]; then
+    die "cannot tell whether $file is published ($dotfiles_edit_class_basis); add --public to write there"
+  fi
+  die "$file $refusal ($dotfiles_edit_class_basis); add --public to write there"
 }
 
 # dotfiles_edit_confirm_target [FD]
@@ -636,9 +670,9 @@ dotfiles_edit_append() {
 # Selects the target from --layer-root LAYER, --file FILE or --source SOURCE;
 # without any of them, from the writer.default_source registry entry as if
 # it were SOURCE. RELATIVE is the standard include under a layer. With SOURCE
-# and no FILE, ROOT/${RELATIVE:h}/zz-SOURCE-KIND.sh wins over ROOT/RELATIVE
-# when it exists. PUBLIC is 1 for --public. Then dotfiles_edit_guard checks
-# the final file.
+# and no FILE, prefer the renamed private include in a legacy personal root,
+# then ROOT/${RELATIVE:h}/zz-SOURCE-KIND.sh and ROOT/RELATIVE.
+# Then dotfiles_edit_guard checks the final file.
 # Sets dotfiles_edit_file (canonical) and dotfiles_edit_layer (the canonical
 # selected root, or empty for FILE alone).
 dotfiles_edit_select_file() {
@@ -657,15 +691,24 @@ dotfiles_edit_select_file() {
     resolved_layer="$REPLY"
     if [[ -z "$file" ]]; then
       local -a candidates
-      candidates=("$resolved_layer/${relative:h}/zz-$source_id-$kind.sh" "$resolved_layer/$relative")
+      candidates=()
+      if [[ "$source_id" == personal ]]; then
+        candidates+=("$resolved_layer/${relative:h}/zz-private-$kind.sh")
+      fi
+      candidates+=("$resolved_layer/${relative:h}/zz-$source_id-$kind.sh" "$resolved_layer/$relative")
       for candidate in "${candidates[@]}"; do
         if [[ -f "$candidate" ]]; then
           file="$candidate"
           break
         fi
       done
-      [[ -n "$file" ]] \
-        || die "source $source_id has no include: neither ${candidates[1]} nor ${candidates[2]} exists; create one or pass --file"
+      if [[ -z "$file" ]]; then
+        local guidance=''
+        if (( implicit && (dotfiles_edit_registry_ids[(Ie)private] || dotfiles_edit_registry_ids[(Ie)site]) )); then
+          guidance=' Set writer.default_source=private on a four-layer stack.'
+        fi
+        die "source $source_id has no include: neither ${(j: nor :)candidates} exists; create one or pass --file.$guidance"
+      fi
     fi
   elif [[ -n "$layer" ]]; then
     dotfiles_edit_canonical_path -d "$layer" || die 'layer root must be an existing directory'

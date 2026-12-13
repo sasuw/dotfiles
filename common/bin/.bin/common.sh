@@ -80,11 +80,13 @@ function source_all_sh_files_in_subdir_of_home() {
   fi
 
   # Loop over matching files; if none exist, the guard skips sourcing
-  local file
+  local file early_check
+  early_check=$(command -v dotfiles_is_early_include) || early_check=''
   for file in "$subdir"/*.sh "$subdir"/*.zsh; do
-    [[ -e "$file" ]] || continue
-    [[ "$file" != "$HOME/.shellinclude/00-personal-root.sh" ]] || continue
-    [[ "$file" != "$HOME/.shellinclude/01-personal-env.sh" ]] || continue
+    [[ -r "$file" ]] || continue
+    if [[ -n "$early_check" ]] && dotfiles_is_early_include "$file"; then
+      continue
+    fi
     debug "Sourcing $file"
 
     if [[ "$DEBUG" == true ]]; then

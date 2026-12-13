@@ -44,9 +44,11 @@ fixtures=${FAKE_FIXTURES:?}
 root=${FAKE_ROOT:?}
 printf '%s\n' "$*" >>"$state/calls"
 dry=0
+json=0
 source_arg=''
 while [ $# -gt 0 ]; do
   case $1 in
+    --[j]son) echo 'unknown option: --json' >&2; exit 2 ;;
     --source) source_arg=$2; shift 2 ;;
     --dry-run) dry=1; shift ;;
     -*) shift ;;
@@ -55,6 +57,10 @@ while [ $# -gt 0 ]; do
 done
 function_name=${1:-}
 [ $# -eq 0 ] || shift
+if [ "${FAKE_REQUIRE_JSON:-0}" = 1 ] && [ "$json" != 1 ]; then
+  echo 'text output requires --json' >&2
+  exit 2
+fi
 serve() { sed "s#@ROOT@#$root#g" -- "$fixtures/$1"; }
 fail_with() { # fail_with CAPTURE: its stderr and exit status
   serve "$1.stderr" >&2
@@ -464,6 +470,22 @@ class OnboardTests(unittest.TestCase):
         self.register('source.generic="$HOME/dotfiles"')
         self.ok('03_preview.sh')
         self.assertTrue(all('--source' not in call for call in self.calls()), self.calls())
+
+    def test_json_option_is_used_for_preview_and_apply(self):
+        wrapper = self.envmaker / 'envmaker.sh'
+        wrapper.write_text(FAKE_ENVMAKER.replace(
+            "    --[j]son) echo 'unknown option: --json' >&2; exit 2 ;;",
+            '    --json) json=1; shift ;;'))
+        self.git(self.envmaker, 'add', 'envmaker.sh')
+        self.git(self.envmaker, 'commit', '-qm', 'Fixture with JSON option')
+        self.envmaker_rev = self.git(self.envmaker, 'rev-parse', 'HEAD').strip()
+        lib = self.generic / 'onboard/lib/onboard_lib.sh'
+        lib.write_text(PIN_ASSIGNMENT.sub(f'readonly ENVMAKER_REV={self.envmaker_rev}',
+                                          lib.read_text()))
+        self.env['FAKE_REQUIRE_JSON'] = '1'
+        self.ok('03_preview.sh')
+        self.ok('04_apply.sh', '--yes')
+        self.assertTrue(all(call.startswith('--json ') for call in self.calls()), self.calls())
 
     def test_preview_shows_why_it_stops(self):
         result = self.fails('03_preview.sh', env={'FAKE_PLAN_FAIL': '1'})

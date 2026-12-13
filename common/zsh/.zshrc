@@ -5,8 +5,12 @@ logger "ZDOT .zshrc started" 2>/dev/null || true
 . "$HOME/.bin/common.sh" #now we can use function source_all_sh_files_in_subdir_of_home
 source_localenv_interactive_files
 
-# Optional personal settings load before prompt and generic snippets.
-[[ ! -r "$HOME/.shellinclude/01-personal-env.sh" ]] || source "$HOME/.shellinclude/01-personal-env.sh"
+# Load layer settings before the prompt and the general include pass.
+if (( ! $+functions[dotfiles_source_layer_env] || ! $+functions[dotfiles_is_early_include] )); then
+  source "$HOME/.bin/lib/dotfiles_root.sh"
+  dotfiles_init_root ""
+fi
+dotfiles_source_layer_env
 
 # Lines configured by zsh-newuser-install
 HISTFILE=~/.zsh_history
@@ -394,7 +398,7 @@ MANPATH="/usr/share/man:$MANPATH"
 export PATH=/usr/local/swift/usr/bin:$PATH
 
 #Source all files in .shellinclude
-source_all_sh_files_in_subdir_of_home ".shellinclude"
+[[ ! -d "$HOME/.shellinclude" ]] || source_all_sh_files_in_subdir_of_home ".shellinclude"
 
 #Remove duplicates from PATH
 typeset -U PATH 

@@ -11,7 +11,7 @@ ONBOARD_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 ONBOARD_ROOT=$(CDPATH='' cd -- "$ONBOARD_DIR/.." && pwd -P)
 ENVMAKER_DIR=${ENVMAKER_DIR:-$HOME/envmaker}
 ENVMAKER_URL=${ENVMAKER_URL:-https://github.com/sasuw/envmaker}
-readonly ENVMAKER_REV=dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c
+readonly ENVMAKER_REV=05111cbab1cb96300b3b8b1d24f272f3502f87ba
 PERSONAL_DIR=${ONBOARD_PERSONAL_DIR:-$HOME/dotfiles-personal}
 STOW_VERSION=2.4.1
 # envmaker always runs /opt/stow-2.4.1/bin/stow; the override is for tests.
@@ -69,6 +69,15 @@ confirm() {
 }
 
 # --- envmaker -------------------------------------------------------------
+
+# Older envmaker versions always print JSON and do not accept --json.
+envmaker_json_args() {
+  ENVMAKER_JSON_ARGS=()
+  local rc=0
+  grep -Eq -e '^[[:space:]]+--json[[:space:])]' -- "$1" || rc=$?
+  [ "$rc" -le 1 ] || return "$rc"
+  [ "$rc" -ne 0 ] || ENVMAKER_JSON_ARGS=(--json)
+}
 
 registry_file() { printf '%s/envmaker/config' "${XDG_CONFIG_HOME:-$HOME/.config}"; }
 
@@ -202,11 +211,13 @@ require_envmaker() {
 # checkout as a one-source stack, as the README's manual commands did.
 envmaker() {
   require_envmaker
+  local -a ENVMAKER_JSON_ARGS
+  envmaker_json_args "$ENVMAKER_DIR/envmaker.sh" || die 'cannot inspect envmaker options.'
   registry_read
   if [ ${#REG_IDS[@]} -gt 0 ]; then
-    bash "$ENVMAKER_DIR/envmaker.sh" "$@"
+    bash "$ENVMAKER_DIR/envmaker.sh" ${ENVMAKER_JSON_ARGS[@]+"${ENVMAKER_JSON_ARGS[@]}"} "$@"
   else
-    bash "$ENVMAKER_DIR/envmaker.sh" --source "generic=$ONBOARD_ROOT" "$@"
+    bash "$ENVMAKER_DIR/envmaker.sh" ${ENVMAKER_JSON_ARGS[@]+"${ENVMAKER_JSON_ARGS[@]}"} --source "generic=$ONBOARD_ROOT" "$@"
   fi
 }
 
@@ -307,6 +318,6 @@ warn_dotfile_dir() {
   [ "$expected" = "$ONBOARD_ROOT" ] && return 0
   say ''
   say "Note: this checkout is not ~/dotfiles. Put this line into"
-  say "  ~/.shellinclude/00-personal-root.sh (or your environment):"
+  say "  ~/.shellinclude/00-private-root.sh (or your environment):"
   say "  export DOTFILE_DIR=\"$ONBOARD_ROOT\""
 }

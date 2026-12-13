@@ -12,7 +12,7 @@ repository for them. For the short version, see
 | `--source ID`      | The root of `source.ID` in envmaker's config                                   |
 | `--layer-root DIR` | A repository you name; use it without a registered stack                       |
 | `--file FILE`      | An existing include file; inside the root when combined with the options above |
-| `--public`         | Allow a destination that is published or unknown                               |
+| `--public`         | Allow an explicit shared, published or unknown destination                     |
 | `--no-git`         | Save the file only; do not stage, commit or push                               |
 | `-n`, `--dry-run`  | Show the change and the Git actions; change nothing                            |
 
@@ -29,8 +29,9 @@ repository for them. For the short version, see
   that line, or with an empty value, they refuse and ask for a destination.
   An unregistered ID, a line that appears twice, and the line in a registry
   without `source.*` entries are errors. The helpers never fall back to
-  another repository. envmaker ignores the line.
-- A published or unknown file needs an explicit destination and `--public`.
+  another repository. Use `writer.default_source=private` on a four-layer
+  stack. envmaker ignores the line.
+- A shared, published or unknown file needs an explicit destination and `--public`.
   The default never writes there, even with `--public`.
 - If you already keep `PATH` entries in a personal `path_additions.sh`,
   `add_to_path.sh` writes to the new `zz-personal-paths.sh` from now on. Keep
@@ -46,10 +47,12 @@ The helpers look at the final file, after following symlinks:
    root.
 2. Otherwise only `docs/plans/public_release_inventory.json` at the root of
    the file's Git checkout counts. Its `files` row for the file's path
-   decides: `personal` and `excluded` are private, `generic` is published. A
-   file without a row is unknown, and so is a file outside any Git checkout.
-   An inventory in a subdirectory is ignored. The helpers read only `source`
-   and `layer` of each row, with `jq`.
+   decides. A `generic` row marks a published file. When the row has a
+   `stack` object, only `stack.layer=private` marks a private file. With the
+   public two-source setup, `personal` and `excluded` rows mark private
+   files. A tracked `docs/plans/layer_split_provenance.json` at the
+   checkout root marks its non-published files as shared. A file without
+   a row or that marker is unknown, as is a file outside any Git checkout.
 3. A file listed as private that has more than one hard link is unknown: its
    other names might be published.
 

@@ -9,9 +9,7 @@ source "$HOME/.bin/common.sh"
 # shellcheck source=common/bin/.bin/lib/dotfiles_root.sh
 source "$HOME/.bin/lib/dotfiles_root.sh"
 dotfiles_init_root ""
-# Optional user-owned include; absent from a generic-only install.
-# shellcheck source=/dev/null
-[ ! -r "$HOME/.shellinclude/01-personal-env.sh" ] || source "$HOME/.shellinclude/01-personal-env.sh"
+dotfiles_source_layer_env
 
 # History settings
 HISTFILE=~/.bash_history
@@ -200,7 +198,8 @@ set -o emacs  # or `set -o vi` if you prefer vi-style bindings
 # versions file was sourced last, after its consumers, and any rename in
 # parts/application/mvn silently broke bash login shells.
 for _mvn_include in "$HOME"/.shellinclude/[0-9][0-9]-maven-*.sh \
-                    "$HOME"/.shellinclude/maven-*.sh; do
+                    "$HOME"/.shellinclude/maven-*.sh \
+                    "$HOME"/.shellinclude/zz-private-maven.sh; do
   # Runtime selection may also include user-owned Maven snippets.
   # shellcheck source=/dev/null
   [ -r "$_mvn_include" ] && source "$_mvn_include"

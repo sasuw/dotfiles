@@ -6,10 +6,10 @@ author expects them to print.
 
 | Item        | Value                                                                                 |
 | ----------- | ------------------------------------------------------------------------------------- |
-| Program     | envmaker, public `sasuw/envmaker` revision `dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c` |
+| Program     | envmaker, public `sasuw/envmaker` revision `05111cbab1cb96300b3b8b1d24f272f3502f87ba` |
 | Stow        | 2.4.1 at `/opt/stow-2.4.1/bin/stow`, the version envmaker runs                        |
 | Perl        | v5.40.1 for the probe; envmaker used the interpreter named in `plan.*.json`           |
-| Captured    | 2026-12-10 on Linux (workstation hostname redacted)                                   |
+| Captured    | 2026-12-13 on Linux (workstation hostname redacted)                                   |
 | Method      | `capture_onboard_fixtures.sh --envmaker DIR --out DIR` (this folder's parent)         |
 | Environment | `env -i`, disposable HOME, XDG roots and TMPDIR, `PATH=/usr/bin:/bin`, `LC_ALL=C`     |
 

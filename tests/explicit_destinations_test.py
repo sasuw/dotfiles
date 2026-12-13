@@ -908,10 +908,118 @@ def public_file(name):
             return base / name
     raise FileNotFoundError(name)
 INVENTORY = 'docs/plans/public_release_inventory.json'
+SPLIT_PROVENANCE = 'docs/plans/layer_split_provenance.json'
 SCRIPTS = ('add_to_path.sh', 'add_function_for_cmd.sh')
 PATHS_ZZ = zz_relative('add_to_path.sh', 'personal')
 ALIAS_ZZ = zz_relative('add_function_for_cmd.sh', 'personal')
 MODES = ([], ['--dry-run'], ['--no-git'])
+
+
+class LayerStackGuardTests(unittest.TestCase):
+    """Run each available writer against combined, split and two-source roots."""
+
+    git = DestinationTests.git
+    run_writer = DestinationTests.run_writer
+    write_registry = DestinationTests.write_registry
+    args_for = DestinationTests.args_for
+    make_source = DestinationTests.make_source
+    state = DestinationTests.state
+
+    def setUp(self):
+        DestinationTests.setUp(self)
+        cd_script = ROOT / 'parts/application/cd/aliases/.bin/cd_add_alias.sh'
+        self.writers = [(BIN / script, zz_relative(script, 'LAYER'), self.args_for(script),
+                         ('--no-git',)) for script in SCRIPTS]
+        # A standalone public checkout does not ship cdaadd.
+        if cd_script.is_file():
+            library = self.home / '.bin/lib/dotfiles_edit_lib.zsh'
+            library.parent.mkdir(parents=True)
+            library.symlink_to(BIN / 'lib/dotfiles_edit_lib.zsh')
+            self.writers.append((cd_script,
+                                 'parts/application/cd/aliases/.shellinclude/zz-LAYER-cd.sh',
+                                 [self.home, 'cd_fixture'], ()))
+
+    def source(self, name, layers, *, stack=False, split=False, inventory=True):
+        rows = []
+        for layer in layers:
+            for _, template, _, _ in self.writers:
+                relative = template.replace('LAYER', layer)
+                row = {'source': relative, 'layer': 'generic' if layer == 'generic' else 'personal'}
+                if stack:
+                    row['stack'] = {'layer': layer}
+                rows.append(row)
+        files = [row['source'] for row in rows]
+        if inventory:
+            files.append(INVENTORY)
+        if split:
+            files.append(SPLIT_PROVENANCE)
+        repo = self.make_source(name, files)
+        if inventory:
+            (repo / INVENTORY).write_text(json.dumps({'files': rows}))
+        if split:
+            (repo / SPLIT_PROVENANCE).write_text(json.dumps({
+                'source_repository': 'example/dotfiles', 'source_commit': '0' * 40,
+            }))
+        self.git(repo, 'add', '.')
+        self.git(repo, 'commit', '-qm', 'classification metadata')
+        return repo
+
+    def check_default(self, repos, source, repo, target_layer, *, shared):
+        for writer, template, args, flags in self.writers:
+            with self.subTest(writer=writer.name, source=source, target=target_layer):
+                target = repo / template.replace('LAYER', target_layer)
+                before = self.state(*repos.values())
+                preview = self.run_writer(writer, '--dry-run', *flags, *args, public=False)
+                if shared:
+                    self.assertEqual(preview.returncode, 1, preview.stdout + preview.stderr)
+                    self.assertIn('is in a shared layer', preview.stderr)
+                    self.assertIn('writer.default_source=private', preview.stderr)
+                    implicit = self.run_writer(writer, *flags, *args, public=True)
+                    self.assertEqual(implicit.returncode, 1, implicit.stdout + implicit.stderr)
+                    explicit = self.run_writer(writer, *flags, '--file', target, *args, public=False)
+                    self.assertEqual(explicit.returncode, 1, explicit.stdout + explicit.stderr)
+                    self.assertIn('add --public', explicit.stderr)
+                    preview = self.run_writer(writer, '--dry-run', *flags,
+                                              '--file', target, *args, public=True)
+                self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
+                self.assertIn(str(target), preview.stdout)
+                self.assertEqual(self.state(*repos.values()), before)
+
+    def test_combined_checkout(self):
+        combined = self.source('combined', ('personal', 'site', 'private'), stack=True)
+        for source in ('personal', 'site', 'private'):
+            self.write_registry(f'source.{source}={combined}', f'writer.default_source={source}')
+            # The old personal registry still reaches the private include here.
+            target_layer = 'site' if source == 'site' else 'private'
+            self.check_default({source: combined}, source, combined, target_layer,
+                               shared=source == 'site')
+
+    def test_split_checkouts(self):
+        repos = {
+            'generic': self.source('generic', ('generic',)),
+            'personal': self.source('personal', ('personal', 'generic'), split=True),
+            'site': self.source('site', ('site',), split=True, inventory=False),
+            'private': self.source('private', ('private',), stack=True),
+        }
+        sources = [f'source.{layer}={repo}' for layer, repo in repos.items()]
+        for layer in ('personal', 'site', 'private'):
+            self.write_registry(*sources, f'writer.default_source={layer}')
+            self.check_default(repos, layer, repos[layer], layer, shared=layer != 'private')
+        for writer, template, args, flags in self.writers:
+            target = repos['personal'] / template.replace('LAYER', 'generic')
+            result = self.run_writer(writer, *flags, '--file', target, *args, public=False)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('is exported to the public repository', result.stderr)
+
+    def test_public_two_source_checkout(self):
+        generic = self.source('generic', ('generic',))
+        personal = self.source('personal', ('personal',))
+        # An untracked file with the same name does not mark a shared checkout.
+        (personal / SPLIT_PROVENANCE).write_text('{}\n')
+        self.write_registry(f'source.generic={generic}', f'source.personal={personal}',
+                            'writer.default_source=personal')
+        self.check_default({'generic': generic, 'personal': personal}, 'personal',
+                           personal, 'personal', shared=False)
 
 
 class GuardTests(unittest.TestCase):
@@ -1007,6 +1115,20 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(self.git(self.root / 'personal-remote.git', 'rev-parse', 'main'),
                                  self.git(self.personal, 'rev-parse', 'HEAD'))
                 self.assertEqual(self.state(self.mixed, self.public, self.plain), others)
+
+    def test_private_includes_with_current_and_legacy_source_ids(self):
+        private = self.classified_source(
+            'private', exported=[], private=[
+                zz_relative(script, source_id)
+                for script in SCRIPTS for source_id in ('private', 'personal')
+            ])
+        for source_id in ('private', 'personal'):
+            self.write_registry(f'source.{source_id}={private}', f'writer.default_source={source_id}')
+            for script in SCRIPTS:
+                target = private / zz_relative(script, 'private')
+                for options in ([], ['--source', source_id]):
+                    with self.subTest(script=script, source_id=source_id, options=options):
+                        self.expect_preview(script, ['--no-git'], options, target, public=False)
 
     def test_registry_location_follows_xdg_config_home(self):
         """The registry is XDG_CONFIG_HOME/envmaker/config, else HOME/.config/envmaker/config.

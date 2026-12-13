@@ -2,10 +2,25 @@
 # Capture the real envmaker and Stow output the onboarding scripts act on.
 # The captures feed tests/onboard_test.py. See PROVENANCE.md next to them.
 
+# Keep the caller's working directory and protect trailing line breaks from
+# command substitution. Prefix relative operands so a literal "-" stays a path.
+capture_physical_dir() {
+  local dir=$1 resolved
+  [[ $dir == /* ]] || dir=./$dir
+  resolved=$(CDPATH='' cd -P -- "$dir" && pwd -P && printf '.') || return 1
+  printf -v "$2" '%s' "${resolved%$'\n.'}"
+}
+
+capture_script_dir() {
+  local script_path=${BASH_SOURCE[0]}
+  [[ $script_path == */* ]] || script_path=./$script_path
+  capture_physical_dir "${script_path%/*}/" "$1"
+}
+
 # Sourcing this file lets the fixture tests exercise the publication boundary.
 publish_captures() {
-  local script_dir
-  script_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+  local script_dir=''
+  capture_script_dir script_dir || return 1
   python3 -I -B "$script_dir/../capture_scrub.py" publish-onboard "$@"
 }
 
@@ -17,8 +32,9 @@ set -euo pipefail
 umask 022
 
 script_name="${0##*/}"
-SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/../../.." && pwd -P)
+SCRIPT_DIR='' REPO_ROOT=''
+capture_script_dir SCRIPT_DIR
+capture_physical_dir "$SCRIPT_DIR/../../.." REPO_ROOT
 
 usage() {
   cat <<HELP
@@ -103,7 +119,7 @@ if [[ -z "$onboard" ]]; then
   done
 fi
 STOW_VERSION=${STOW_VERSION:-2.4.1}
-stow_exe=/opt/stow-$STOW_VERSION/bin/stow
+stow_exe=${STOW_BIN:-/opt/stow-$STOW_VERSION/bin/stow}
 hash python3 2>&- || die 'Python 3 is required'
 for tool in jq git perl sed cmp; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
@@ -112,13 +128,26 @@ done
   die "$envmaker_dir is no envmaker checkout"
 [[ -x "$stow_exe" ]] || die "$stow_exe is not installed"
 [[ -x "$onboard/mark_personal_includes.sh" ]] || die "no onboarding scripts at $onboard"
+[[ -f "$onboard/lib/onboard_lib.sh" ]] || die "no onboarding library at $onboard/lib/onboard_lib.sh"
 [[ ! -e "$out" && ! -L "$out" ]] || die "$out exists"
-envmaker_dir=$(CDPATH='' cd -- "$envmaker_dir" && pwd -P)
+capture_physical_dir "$envmaker_dir" envmaker_dir || die "cannot resolve envmaker directory: $envmaker_dir"
 envmaker_rev=$(git -C "$envmaker_dir" rev-parse HEAD 2>/dev/null) || envmaker_rev=unknown
 if [[ "$dry_run" == true ]]; then
   printf 'Would capture envmaker %s and %s into %s\n' "$envmaker_rev" "$stow_exe" "$out"
   exit 0
 fi
+
+# Reuse the published onboarding compatibility detection. The library replaces
+# die and STOW_VERSION. A dry run stops above and runs nothing from --onboard.
+capture_stow_version=$STOW_VERSION
+# shellcheck disable=SC1091 # --onboard chooses the library at runtime
+source "$onboard/lib/onboard_lib.sh"
+die() {
+  printf '%s: %s\n' "$script_name" "$*" >&"${die_fd:-2}"
+  exit 1
+}
+STOW_VERSION=$capture_stow_version
+envmaker_json_args "$envmaker_dir/envmaker.sh" || die 'cannot inspect envmaker options'
 
 root=$(mktemp -d "${TMPDIR:-/tmp}/onboard-capture.XXXXXX") || die 'cannot create a temporary directory'
 root=$(CDPATH='' cd -- "$root" && pwd -P)
@@ -157,17 +186,25 @@ cap() {
   local name=$1 h=$2 ext=json status
   shift 2
   if [[ "$1" == --ext ]]; then ext=$2; shift 2; fi
+  local json_args=()
+  if [[ "$ext" == json || "$name" == recover.pending ]]; then
+    json_args=(${ENVMAKER_JSON_ARGS[@]+"${ENVMAKER_JSON_ARGS[@]}"})
+  fi
   local env_args=()
   while IFS= read -r line; do env_args+=("$line"); done < <(emit_env "$h")
   set +e
-  (cd -- "$cwd" && env -i "${env_args[@]}" bash "$envmaker_dir/envmaker.sh" "$@") \
+  (cd -- "$cwd" && env -i "${env_args[@]}" bash "$envmaker_dir/envmaker.sh" ${json_args[@]+"${json_args[@]}"} "$@") \
     >"$out/$name.$ext" 2>"$out/$name.stderr"
   status=$?
   set -e
   printf '%s\n' "$status" >"$out/$name.rc"
   [[ -s "$out/$name.stderr" ]] || rm -f -- "$out/$name.stderr"
   [[ -s "$out/$name.$ext" ]] || rm -f -- "$out/$name.$ext"
-  printf '%s\t%s\tenvmaker.sh %s\n' "$name" "$status" "$*" >>"$tsv"
+  {
+    printf '%s\t%s\tenvmaker.sh ' "$name" "$status"
+    if (( ${#json_args[@]} )); then printf '%s ' "${json_args[@]}"; fi
+    printf '%s\n' "$*"
+  } >>"$tsv"
 }
 
 first_stack=(--source "generic=$generic")

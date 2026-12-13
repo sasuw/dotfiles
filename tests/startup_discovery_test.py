@@ -38,7 +38,7 @@ class StartupDiscoveryTest(unittest.TestCase):
 
     def test_default_hook_and_caller_override(self):
         self.assertEqual(self.shell('print -r -- $DOTFILE_DIR'), str(self.home / 'dotfiles'))
-        hook = self.home / '.shellinclude/00-personal-root.sh'
+        hook = self.home / '.shellinclude/00-private-root.sh'
         hook.write_text('DOTFILE_DIR="$HOME/custom root"\n')
         self.assertEqual(self.shell('print -r -- $DOTFILE_DIR'), str(self.home / 'custom root'))
         self.env['DOTFILE_DIR'] = str(self.home / 'caller root')
@@ -72,6 +72,71 @@ class StartupDiscoveryTest(unittest.TestCase):
                        text=True, capture_output=True, check=True)
         self.assertEqual(marker.read_text().splitlines(),
                          ['localenv', 'early', 'first', 'second', 'zsh'])
+
+    def test_layer_order_and_maven_parity(self):
+        includes = self.home / '.shellinclude'
+        (self.home / '.bashrc').symlink_to(ROOT / 'common/bash/.bashrc')
+        marker = self.home / 'markers'
+        layers = (
+            ('00-private-values.sh', 'values'),
+            ('00-private-root.sh', 'root'),
+            ('01-personal-env.sh', 'personal'),
+            ('01-site-env.sh', 'site'),
+            ('01-private-env.sh', 'private'),
+        )
+        maven = (
+            ('00-maven-versions-env.sh', 'versions'),
+            ('maven-exports.sh', 'maven'),
+            ('zz-private-maven.sh', 'private-maven'),
+        )
+        for selected in ((), layers[2:4], layers):
+            snippets = selected + (maven if selected == layers else maven[:2])
+            for name, label in snippets:
+                (includes / name).write_text(f'printf "{label}\\n" >> "$HOME/markers"\n')
+            for command in (['bash', '--noprofile', '--norc', '-c', '. ~/.bashrc'],
+                            ['zsh', '-i', '-c', 'exit']):
+                with self.subTest(shell=command[0], layers=len(selected)):
+                    result = subprocess.run(command, env=self.env, stdin=subprocess.DEVNULL,
+                                            text=True, capture_output=True, check=True)
+                    self.assertEqual(result.stderr, '')
+                    self.assertEqual(marker.read_text().splitlines(),
+                                     [label for _, label in snippets])
+                    marker.unlink()
+
+    def test_zshrc_reload_with_only_the_previous_root_function(self):
+        includes = self.home / '.shellinclude'
+        for name, label in (
+            ('00-private-values.sh', 'values'),
+            ('00-private-root.sh', 'root'),
+            ('01-personal-env.sh', 'personal'),
+            ('01-site-env.sh', 'site'),
+            ('01-private-env.sh', 'private'),
+            ('10-later.sh', 'later'),
+        ):
+            (includes / name).write_text(
+                f'printf "%s:%s\\n" "{label}" "${{PROMPT_SEPARATOR:+prompt}}" >> "$HOME/markers"\n'
+            )
+        # -f skips .zshenv. Only the pre-update function is already loaded.
+        result = subprocess.run(
+            ['zsh', '-f', '-i', '-c', 'dotfiles_init_root() { :; }; source "$HOME/.zshrc"'],
+            env=self.env, stdin=subprocess.DEVNULL, text=True, capture_output=True, check=True,
+        )
+        self.assertEqual(result.stderr, '')
+        self.assertEqual((self.home / 'markers').read_text().splitlines(),
+                         ['values:', 'root:', 'personal:', 'site:', 'private:', 'later:prompt'])
+
+    def test_shells_start_with_dangling_prerestow_links(self):
+        includes = self.home / '.shellinclude'
+        for old_name in ('00-personal-root.sh', 'zz-personal-cd.sh', 'zz-personal-paths.sh'):
+            (includes / old_name).symlink_to(self.home / 'removed' / old_name)
+        (self.home / '.bashrc').symlink_to(ROOT / 'common/bash/.bashrc')
+        for command in (['bash', '--noprofile', '--norc', '-c', '. ~/.bashrc; printf "%s" "$DOTFILE_DIR"'],
+                        ['zsh', '-i', '-c', 'print -nr -- "$DOTFILE_DIR"']):
+            with self.subTest(shell=command[0]):
+                result = subprocess.run(command, env=self.env, stdin=subprocess.DEVNULL,
+                                        text=True, capture_output=True, check=True)
+                self.assertEqual(result.stderr, '')
+                self.assertEqual(result.stdout, str(self.home / 'dotfiles'))
 
     def rule(self, name, env):
         return subprocess.run([ROOT / 'rules' / name], env=env,

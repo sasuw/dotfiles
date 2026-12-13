@@ -36,8 +36,7 @@ Options:
   -f, --file FILE       Write to an explicit existing shell include file;
                         with --layer-root or --source, FILE must be inside
                         that root and its Git repository
-      --public          Allow an explicit destination that is exported to
-                        the public repository or cannot be classified
+      --public          Allow an explicit shared, exported or unclassified file
       --force      Allow a NAME that is already a command, builtin, or
                    reserved word for zsh
   -n, --dry-run    Print the definition and target file; change nothing
@@ -46,15 +45,14 @@ Options:
 
 Without --layer-root, --source or --file, the source that
 writer.default_source=ID in that registry names is used as with --source ID;
-without that entry the run is refused. An unknown ID fails.
-The final file is exported when a .dotfiles-public-export marker sits in its
-directory or any directory above it. Otherwise the export inventory
-docs/plans/public_release_inventory.json at the root of its Git checkout
-decides: layer personal or excluded is private, generic is exported, a file
-without a row, or with several hard links, is unclassified. An exported or
-unclassified file needs an explicit destination and --public. So a personal
-source needs its include listed as personal in its own inventory first;
-onboard/mark_personal_includes.sh does that. See docs/helper_scripts.md.
+without that entry the run is refused. Use writer.default_source=private on
+a four-layer stack. The public two-source setup uses personal.
+The default accepts only a private file. With four-layer inventory rows,
+stack.layer=private marks a private file and generic export rows stay exported.
+Split personal and site checkouts mark their non-exported files as shared.
+In the public two-source setup, onboard/mark_personal_includes.sh lists the
+personal includes as private. Shared, exported and unclassified files need
+an explicit destination and --public. See docs/helper_scripts.md.
 --source excludes --layer-root.
 The run is refused when NAME is invalid, NAME is already defined in FILE, in
 the shell files of the selected root, of this script's checkout or of any

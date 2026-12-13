@@ -1,19 +1,102 @@
 #!/usr/bin/env zsh
 
+# _h0g_fit_line LINE COLUMNS MARKER: store LINE in REPLY, cut to COLUMNS display
+# columns including MARKER when it is wider.
+# zsh counts an emoji presentation selector (U+FE0F) as no column, but terminals
+# may show the character before it two columns wide. Terminals also differ on
+# joined emoji and skin tones. Count the wider form.
+_h0g_fit_line() {
+  local line="$1" marker="$3" char
+  local -i columns=$2 limit=$(( $2 - ${#marker} ))
+  local -i i code width used=0 cut=0 base_width=0 join_next=0 linker flag=0
+
+  REPLY="$line"
+  if [[ "$line" != *[^[:ascii:]]* ]]; then
+    (( ${#line} > columns )) && REPLY="${line[1,limit]}$marker"
+    return 0
+  fi
+
+  for (( i = 1; i <= ${#line}; i++ )); do
+    char="${line[i]}"
+    code=$(( #char ))
+    width=${(m)#char}
+    # Unicode 17 Indic_Conjunct_Break=Linker (DerivedCoreProperties.txt).
+    # Keep a linker and subsequent combining marks with the next consonant.
+    case "$char" in
+      $'\u094d'|$'\u09cd'|$'\u0acd'|$'\u0b4d'|$'\u0c4d'|$'\u0d4d'|\
+      $'\u1039'|$'\u17d2'|$'\u1a60'|$'\u1b44'|$'\u1bab'|$'\ua9c0'|$'\uaaf6'|\
+      $'\U10a3f'|$'\U11133'|$'\U113d0'|$'\U1193e'|$'\U11a47'|$'\U11a99'|$'\U11f42')
+        linker=1
+        ;;
+      *) linker=0 ;;
+    esac
+    if (( code == 0xFE0F )); then
+      width=$(( base_width == 1 ))
+      base_width=2
+    elif (( width == 0 || join_next || linker || (code >= 0x1F3FB && code <= 0x1F3FF) )); then
+      : # Combining mark, joined emoji, skin tone or conjunct: keep together.
+    elif (( flag && code >= 0x1F1E6 && code <= 0x1F1FF )); then
+      flag=0 # Second half of a flag: same cluster.
+    else
+      (( used <= limit )) && cut=$(( i - 1 ))
+      base_width=$width
+      flag=$(( code >= 0x1F1E6 && code <= 0x1F1FF ))
+    fi
+    if (( linker || code == 0x200D )); then
+      join_next=1
+    elif (( width > 0 )); then
+      join_next=0
+    fi
+    used=$(( used + width ))
+    if (( used > columns )); then
+      REPLY="${line[1,cut]}$marker"
+      return 0
+    fi
+  done
+}
+
 ### Search history, when multiple terms given they are combined with AND
+# Usage: h0g_and [-f|--full] [--] [term ...]
+# On a terminal, lines wider than the terminal are cut and end in " (...)".
+# -f/--full shows complete lines. Redirections keep every line intact.
+# Use -- before a first search term that is itself -f or --full.
 h0g_and() {
+  local full=0
+  while (( $# )); do
+    case "$1" in
+      -f|--full) full=1; shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+
   local out
-  out=$(history 0 \
-    | rg -v 'h0g ' \
-    | rg -v 'hgg ' \
-    | rg '^[[:space:]]*[0-9]+[[:space:]]+') || return
+  out=$(history 0 |
+    rg -v 'h0g ' |
+    rg -v 'hgg ' |
+    rg '^[[:space:]]*[0-9]+[[:space:]]+') || return
 
   local term
   for term in "$@"; do
     out=$(print -r -- "$out" | rg -iF -- "$term") || return
   done
 
-  print -r -- "$out"
+  if (( full )) || [[ ! -t 1 ]]; then
+    print -r -- "$out"
+    return
+  fi
+
+  local marker=' (...)'
+  if (( COLUMNS <= ${#marker} )); then
+    print -r -- "$out"
+    return
+  fi
+
+  local line REPLY
+  for line in "${(@f)out}"; do
+    _h0g_fit_line "$line" "$COLUMNS" "$marker"
+    print -r -- "$REPLY"
+  done
 }
 
 function h0g_or(){
@@ -24,7 +107,7 @@ function h0g_or(){
     history 0 | rg -v 'h0g ' | rg -v 'hgg ' | eval "rg -i '[0-9]{1,}[[:space:]]+.*?''$grep_args'"
 }
 #hgg: history grep (the extra g is there to avoid confusion with version management tool HG, aka. Mercury)
-alias hgg='h0g_and' #with multiple params and is the default behaviour
+alias hgg='h0g_and' #with multiple params and is the default behaviour; hgg -f shows complete lines
 alias hggo='h0g_or'
 
 #history cmd

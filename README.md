@@ -148,12 +148,12 @@ instead. Do not run plain `stow` to get around a refusal.
 <summary>Prefer to type the commands yourself?</summary>
 
 Install GNU Stow 2.4.1 under `/opt` as envmaker's
-[Stow prerequisite guide](https://github.com/sasuw/envmaker/blob/dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c/docs/prerequisites.md)
+[Stow prerequisite guide](https://github.com/sasuw/envmaker/blob/05111cbab1cb96300b3b8b1d24f272f3502f87ba/docs/prerequisites.md)
 describes. Use the same envmaker commit as the onboarding scripts so the
 commands and linked guides match the installed version.
 
 ```bash
-ENVMAKER_REV=dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c
+ENVMAKER_REV=05111cbab1cb96300b3b8b1d24f272f3502f87ba
 git clone --no-checkout https://github.com/sasuw/envmaker "$HOME/envmaker" &&
   git -C "$HOME/envmaker" checkout --quiet --detach "$ENVMAKER_REV" &&
   bash "$HOME/envmaker/envmaker.sh" --source generic="$HOME/dotfiles" plan &&
@@ -170,11 +170,12 @@ directories and `ls` the links envmaker recorded.
 
 ### After the install
 
-- zsh loads everything in `~/.shellinclude/`: first all `*.sh` files, then all
-  `*.zsh` files, each in name order. Bash does not read that directory; it
-  loads only `00-personal-root.sh`, `01-personal-env.sh`, `java-exports.sh`
-  and the Maven includes from it. The helper scripts below and
-  `zz-personal-settings.sh` therefore affect zsh only.
+- Bash and zsh load the optional early includes in this order:
+  `00-private-values.sh`, `00-private-root.sh`, `01-personal-env.sh`,
+  `01-site-env.sh` and `01-private-env.sh`. Bash also loads `java-exports.sh`
+  and the Maven includes. zsh loads the remaining readable `*.sh` files
+  followed by `*.zsh` files in name order. `zz-personal-settings.sh` affects
+  zsh only.
 - The SSH shell include resets terminal colors after an interactive `ssh`
   command exits. Open a new zsh after restowing to load the `ssh` function.
 - `.zshenv` loads `.zshvars`, `.zshversions`, `.bin/common.sh` and
@@ -190,10 +191,10 @@ directories and `ls` the links envmaker recorded.
   reload the shell. After editing files that are already linked, a new shell
   is enough.
 - If your generic checkout is not at `$HOME/dotfiles`, set `DOTFILE_DIR` in
-  your environment or in `~/.shellinclude/00-personal-root.sh`. A value from
+  your environment or in `~/.shellinclude/00-private-root.sh`. A value from
   the environment wins. Paths with spaces work. zsh exports the result, so a
   shell started from another one keeps the old value; change
-  `00-personal-root.sh` and then open a new terminal.
+  `00-private-root.sh` and then open a new terminal.
 - Tool versions are pinned in the tree: Stow and JMeter in
   `common/zsh/.zshversions`, LEGO in `common/zsh/.zshvars`. The rule scripts
   read the pins from their own repository, so they work before anything is
@@ -405,8 +406,8 @@ point nowhere until it is back. Recovery refuses to touch files that someone
 replaced and refuses while a recorded process is still running. Do not delete
 envmaker's journal, state or lock files, and do not rerun a failed operation
 blindly. envmaker's
-[state and recovery reference](https://github.com/sasuw/envmaker/blob/dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c/docs/overlay_state.md)
-and [migration guide](https://github.com/sasuw/envmaker/blob/dcc5fccc9ef0fea21e4d63f5acb1ad157869f36c/docs/migrate_overlay.md)
+[state and recovery reference](https://github.com/sasuw/envmaker/blob/05111cbab1cb96300b3b8b1d24f272f3502f87ba/docs/overlay_state.md)
+and [migration guide](https://github.com/sasuw/envmaker/blob/05111cbab1cb96300b3b8b1d24f272f3502f87ba/docs/migrate_overlay.md)
 have the details.
 
 ## Checks and license
