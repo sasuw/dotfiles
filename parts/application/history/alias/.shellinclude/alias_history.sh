@@ -56,15 +56,25 @@ _h0g_fit_line() {
 }
 
 ### Search history, when multiple terms given they are combined with AND
-# Usage: h0g_and [-f|--full] [--] [term ...]
+# Usage: h0g_and [-f|--full] [-b|--begin STRING] [--] [term ...]
 # On a terminal, lines wider than the terminal are cut and end in " (...)".
 # -f/--full shows complete lines. Redirections keep every line intact.
-# Use -- before a first search term that is itself -f or --full.
+# -b/--begin keeps only commands that start with STRING. Like the terms, STRING
+# is literal and ignores case.
+# Use -- before a first search term that is itself an option.
 h0g_and() {
-  local full=0
+  local full=0 begin=
   while (( $# )); do
     case "$1" in
       -f|--full) full=1; shift ;;
+      -b|--begin)
+        if (( $# < 2 )); then
+          print -ru2 -- "hgg: $1 requires a string"
+          return 2
+        fi
+        begin="$2"
+        shift 2
+        ;;
       --) shift; break ;;
       *) break ;;
     esac
@@ -75,6 +85,15 @@ h0g_and() {
     rg -v 'h0g ' |
     rg -v 'hgg ' |
     rg '^[[:space:]]*[0-9]+[[:space:]]+') || return
+
+  if [[ -n "$begin" ]]; then
+    # Escape regex characters: rg cannot anchor a fixed string (-F).
+    setopt local_options extended_glob
+    local MATCH MBEGIN MEND special='[][\\.+*?()|{}^$]'
+    begin="${begin//(#m)${~special}/\\$MATCH}"
+    # history prints the event number, two spaces and the command.
+    out=$(print -r -- "$out" | rg -i -- "^ *[0-9]+  $begin") || return
+  fi
 
   local term
   for term in "$@"; do
@@ -107,7 +126,7 @@ function h0g_or(){
     history 0 | rg -v 'h0g ' | rg -v 'hgg ' | eval "rg -i '[0-9]{1,}[[:space:]]+.*?''$grep_args'"
 }
 #hgg: history grep (the extra g is there to avoid confusion with version management tool HG, aka. Mercury)
-alias hgg='h0g_and' #with multiple params and is the default behaviour; hgg -f shows complete lines
+alias hgg='h0g_and' #with multiple params and is the default behaviour; hgg -f shows complete lines, hgg -b date finds commands starting with date
 alias hggo='h0g_or'
 
 #history cmd
